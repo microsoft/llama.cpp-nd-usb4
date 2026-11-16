@@ -31,3 +31,8 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * weights,
                                    const ggml_tensor * logits,
                                    const ggml_tensor * ids);
+
+// The MoE router MUL_MAT (f32 weight, 128 experts, one token) and the softmax/top-k/norm group after it in one
+// launch; bit-identical to mul_mat_vec_f + topk_moe_cuda.
+void ggml_cuda_op_router_topk_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * router, ggml_tensor * weights,
+                                  ggml_tensor * ids, const ggml_tensor * clamp, const ggml_tensor * scale);

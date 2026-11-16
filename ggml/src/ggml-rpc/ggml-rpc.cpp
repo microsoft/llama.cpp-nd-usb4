@@ -4,6 +4,7 @@
 #include "ggml-cpp.h"
 #include "transport.h"
 #include "log.h"
+#include "rpc-graph-cache.h"
 
 #include <array>
 #include <chrono>
@@ -16,6 +17,7 @@
 #include <condition_variable>
 #include <future>
 #include <memory>
+#include <functional>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -24,6 +26,15 @@
 #include <filesystem>
 #include <algorithm>
 #include <atomic>
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#ifdef _WIN32
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#endif
+
 
 namespace fs = std::filesystem;
 
@@ -78,11 +89,14 @@ enum rpc_cmd {
     RPC_CMD_COMM_INIT,
     RPC_CMD_COMM_ALLREDUCE,
     RPC_CMD_COMM_FREE,
+    RPC_CMD_MESH_INIT,
+    RPC_CMD_GRAPH_COMPUTE_SEQ,
     RPC_CMD_NONE,
     RPC_CMD_COUNT,
 };
 
 static_assert(RPC_CMD_HELLO == 14, "RPC_CMD_HELLO must be always 14");
+static_assert(RPC_CMD_MESH_INIT == 23 && RPC_CMD_GRAPH_COMPUTE_SEQ == 24, "private v128.4 mesh command IDs");
 
 static const char * rpc_cmd_name(enum rpc_cmd cmd) {
     switch (cmd) {
@@ -109,6 +123,8 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
         case RPC_CMD_COMM_INIT:         return "COMM_INIT";
         case RPC_CMD_COMM_ALLREDUCE:    return "COMM_ALLREDUCE";
         case RPC_CMD_COMM_FREE:         return "COMM_FREE";
+        case RPC_CMD_MESH_INIT:         return "MESH_INIT";
+        case RPC_CMD_GRAPH_COMPUTE_SEQ: return "GRAPH_COMPUTE_SEQ";
         case RPC_CMD_NONE:              return "NONE";
         default:                        return "UNKNOWN";
     }
@@ -117,12 +133,11 @@ static const char * rpc_cmd_name(enum rpc_cmd cmd) {
 // Try RPC_CMD_SET_TENSOR_HASH first when data size is larger than this threshold
 const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
 
-// Maximum number of graphs cached per device; client and server must use the same value
-// so that both sides clear their caches at the same point in the message stream
-const size_t GRAPH_CACHE_MAX = 1024;
-
 struct rpc_msg_hello_req {
     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
+    uint64_t graph_cache_tag;
+    uint64_t tensor_overhead;
+    uint64_t graph_overhead;
 };
 
 // server feature flags in rpc_msg_hello_rsp::flags
@@ -136,6 +151,7 @@ struct rpc_msg_hello_rsp {
     uint8_t patch;
     uint8_t flags;
     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
+    uint64_t graph_cache_tag;
 };
 
 struct rpc_msg_device_count_rsp {
@@ -274,9 +290,49 @@ struct rpc_msg_comm_free_req {
     uint32_t device;
 };
 
+// Joins a server to the direct all-to-all mesh: its rank, whether the coordinator takes part
+// (over this RPC connection), and the endpoint of the dedicated link to the other worker.
+struct rpc_msg_mesh_init_req {
+    uint32_t device;
+    uint32_t rank;
+    uint32_t nranks;
+    uint32_t coord_rank;  // RPC_MESH_NO_RANK when the coordinator holds no shard
+    uint32_t peer_rank;   // RPC_MESH_NO_RANK when there is no other worker
+    uint32_t peer_listen; // 1: listen on peer_endpoint, 0: connect to it
+    char     peer_endpoint[64];
+};
+
+struct rpc_msg_mesh_init_rsp {
+    uint8_t ok;
+    uint8_t coord_nd;
+    uint8_t peer_nd;
+};
+
+struct rpc_msg_graph_compute_seq_rsp {
+    uint8_t ok;
+};
+
 #pragma pack(pop)
 
 // RPC data structures
+
+static constexpr uint64_t RPC_GRAPH_CACHE_TAG = 0x32444e554f42444eULL; // NDBOUND2
+
+struct rpc_connection {
+    std::shared_ptr<socket_t> sock;
+    std::mutex io_mutex;
+    std::mutex graph_mutex;
+    std::unordered_map<uint32_t, rpc_graph_cache<uint8_t>> graphs;
+    uint64_t full = 0;
+    uint64_t replay = 0;
+    uint64_t transient = 0;
+
+    ~rpc_connection() {
+        if (std::getenv("GGML_RPC_GRAPH_CACHE_STATS")) {
+            GGML_LOG_INFO("RPC_GRAPH_CACHE full=%" PRIu64 " replay=%" PRIu64 " transient=%" PRIu64 "\n", full, replay, transient);
+        }
+    }
+};
 
 static ggml_guid_t ggml_backend_rpc_guid() {
     static ggml_guid guid = {0x99, 0x68, 0x5b, 0x6c, 0xd2, 0x83, 0x3d, 0x24, 0x25, 0x36, 0x72, 0xe1, 0x5b, 0x0e, 0x14, 0x03};
@@ -296,6 +352,7 @@ struct ggml_backend_rpc_buffer_type_context {
     std::string name;
     size_t      alignment;
     size_t      max_size;
+
 };
 
 class rpc_dispatcher;
@@ -310,6 +367,8 @@ struct ggml_backend_rpc_buffer_context {
     std::shared_ptr<rpc_dispatcher>   dispatcher;
     void                            * base_ptr;
     uint64_t                          remote_ptr;
+    std::string endpoint;
+    uint32_t device;
 };
 
 // RPC helper functions
@@ -326,13 +385,11 @@ static uint64_t fnv_hash(const uint8_t * data, size_t len, uint64_t hash = 0xcbf
 }
 
 static bool send_msg(socket_ptr sock, const void * msg, size_t msg_size) {
-    if (!sock->send_data(&msg_size, sizeof(msg_size))) {
-        return false;
-    }
-    if (!sock->send_data(msg, msg_size)) {
-        return false;
-    }
-    return sock->flush();
+    sock->cork();
+    const bool ok = sock->send_data(&msg_size, sizeof(msg_size))
+                 && sock->send_data(msg, msg_size);
+    const bool flushed = sock->uncork();
+    return ok && flushed;
 }
 
 static bool recv_msg(socket_ptr sock, void * msg, size_t msg_size) {
@@ -363,8 +420,7 @@ static bool recv_msg(socket_ptr sock, std::vector<uint8_t> & input) {
     return sock->recv_data(input.data(), size);
 }
 
-static bool parse_endpoint(const std::string & endpoint, std::string & host, int & port) {
-    size_t pos = endpoint.find(':');
+static bool parse_endpoint(const std::string & endpoint, std::string & host, int & port) {    size_t pos = endpoint.find(':');
     if (pos == std::string::npos) {
         return false;
     }
@@ -382,20 +438,14 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
 // No response
 static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
     uint8_t cmd_byte = cmd;
-    if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
-        return false;
-    }
+    sock->cork();
     const size_t request_size = input_size + payload_size;
-    if (!sock->send_data(&request_size, sizeof(request_size))) {
-        return false;
-    }
-    if (!sock->send_data(input, input_size)) {
-        return false;
-    }
-    if (payload_size > 0 && !sock->send_data(payload, payload_size)) {
-        return false;
-    }
-    return sock->flush();
+    const bool ok = sock->send_data(&cmd_byte, sizeof(cmd_byte))
+                 && sock->send_data(&request_size, sizeof(request_size))
+                 && sock->send_data(input, input_size)
+                 && (payload_size == 0 || sock->send_data(payload, payload_size));
+    const bool flushed = sock->uncork();
+    return ok && flushed;
 }
 
 static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size) {
@@ -442,6 +492,9 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, rpc_dispatch
     rpc_msg_hello_rsp response = {};
 
     sock->get_caps(request.conn_caps);
+    request.graph_cache_tag = RPC_GRAPH_CACHE_TAG;
+    request.tensor_overhead = ggml_tensor_overhead();
+    request.graph_overhead = ggml_graph_overhead_custom(1, false);
 
     bool status = send_rpc_cmd(sock, RPC_CMD_HELLO, &request, sizeof(request), &response, sizeof(response));
     if (!status) {
@@ -449,8 +502,9 @@ static bool negotiate_hello(const std::shared_ptr<socket_t> & sock, rpc_dispatch
         return false;
     }
 
-    if (response.major != RPC_PROTO_MAJOR_VERSION || response.minor > RPC_PROTO_MINOR_VERSION) {
-        LOG_ERROR("RPC server version mismatch: %d.%d.%d\n",
+    if (response.major != RPC_PROTO_MAJOR_VERSION || response.minor != RPC_PROTO_MINOR_VERSION ||
+        response.patch != RPC_PROTO_PATCH_VERSION || response.graph_cache_tag != RPC_GRAPH_CACHE_TAG) {
+        GGML_LOG_ERROR("RPC server version mismatch: %d.%d.%d\n",
                        response.major, response.minor, response.patch);
         return false;
     }
@@ -533,6 +587,8 @@ public:
     void work();
 
     bool get_send_tensor_hash() const { return flags & RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH; }
+    std::shared_ptr<rpc_connection> get_connection() const { return connection; }
+    void free_buffer(std::shared_ptr<rpc_msg_free_buffer_req> request);
 
     ~rpc_dispatcher();
 
@@ -555,8 +611,7 @@ private:
         std::shared_future<void> sf;
     };
 
-    std::mutex graph_mutex;
-    std::unordered_map<uint32_t, std::unordered_set<uint64_t>> graph_uids;
+    std::shared_ptr<rpc_connection> connection = std::make_shared<rpc_connection>();
 
     rpc_msg_queue queue;
     socket_ptr    sock;
@@ -564,7 +619,7 @@ private:
     rpc_dispatcher_flags flags = {};
 
     std::atomic_uint busy_spin_users = 0;
-    std::atomic_bool running;
+    std::atomic_bool running{false};
     std::thread      thread;
 };
 
@@ -666,6 +721,7 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
         return false;
     }
     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
+    connection->sock = sock;
     running = true;
     thread = std::thread(rpc_dispatcher_trampoline, this);
     return true;
@@ -687,6 +743,7 @@ void rpc_dispatcher::work() {
             break;
         }
         if (msg_ptr->cmd != RPC_CMD_NONE) {
+            std::lock_guard<std::mutex> io_lock(connection->io_mutex);
             LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
             const bool trace = rpc_log_debug_level() >= 3;
@@ -711,24 +768,58 @@ void rpc_dispatcher::work() {
 }
 
 rpc_dispatcher::~rpc_dispatcher() {
+    if (running) {
+        synchronize();
+    }
     running = false;
     queue.interrupt();
-    sock = nullptr;
     if (thread.joinable()) {
         thread.join();
+    }
+    sock = nullptr;
+}
+
+struct rpc_dispatcher_cache {
+    std::mutex mutex;
+    std::unordered_map<std::string, std::shared_ptr<rpc_dispatcher>> dispatchers;
+};
+
+static rpc_dispatcher_cache & dispatcher_cache() {
+    static rpc_dispatcher_cache cache;
+    return cache;
+}
+
+static void release_unused_socket(const std::string & endpoint) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_RPC_EARLY_CLOSE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (!enabled) {
+        return;
+    }
+    std::shared_ptr<rpc_dispatcher> released;
+    auto & cache = dispatcher_cache();
+    {
+        std::lock_guard<std::mutex> lock(cache.mutex);
+        auto it = cache.dispatchers.find(endpoint);
+        if (it != cache.dispatchers.end() && it->second.use_count() == 1) {
+            released = std::move(it->second);
+            cache.dispatchers.erase(it);
+        }
+    }
+    if (released) {
+        LOG_INFO("RPC_EARLY_CLOSE endpoint=%s unused-cache-socket\n", endpoint.c_str());
     }
 }
 
 static std::shared_ptr<rpc_dispatcher> get_dispatcher(const std::string & endpoint) {
-    static std::mutex mutex;
-    std::lock_guard<std::mutex> lock(mutex);
-    static std::unordered_map<std::string, std::weak_ptr<rpc_dispatcher>> dispatchers;
+    auto & cache = dispatcher_cache();
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto & dispatchers = cache.dispatchers;
 
     auto it = dispatchers.find(endpoint);
     if (it != dispatchers.end()) {
-        if (auto dispatcher = it->second.lock()) {
-            return dispatcher;
-        }
+        return it->second;
     }
 
     auto dispatcher = std::make_shared<rpc_dispatcher>();
@@ -744,8 +835,10 @@ static void ggml_backend_rpc_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     auto request = std::make_shared<rpc_msg_free_buffer_req>();
     request->remote_ptr = ctx->remote_ptr;
     LOG_DBG2("[%s] remote_ptr: 0x%" PRIx64 "\n", __func__, request->remote_ptr);
-    ctx->dispatcher->send(RPC_CMD_FREE_BUFFER, request, sizeof(*request), nullptr, 0, nullptr, 0);
+    ctx->dispatcher->free_buffer(request);
+    const std::string endpoint = ctx->endpoint;
     delete ctx;
+    release_unused_socket(endpoint);
 }
 
 static void * ggml_backend_rpc_buffer_get_base(ggml_backend_buffer_t buffer) {
@@ -1019,7 +1112,7 @@ static ggml_backend_buffer_t ggml_backend_rpc_buffer_type_alloc_buffer(ggml_back
                 response.remote_ptr, rpc_log_format_size(response.remote_size).c_str());
         ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft,
             ggml_backend_rpc_buffer_interface,
-            new ggml_backend_rpc_buffer_context{dispatcher, nullptr, response.remote_ptr},
+            new ggml_backend_rpc_buffer_context{dispatcher, nullptr, response.remote_ptr, buft_ctx->endpoint, buft_ctx->device},
             response.remote_size);
         return buffer;
     } else {
@@ -1170,8 +1263,10 @@ static const char * ggml_backend_rpc_name(ggml_backend_t backend) {
 
 static void ggml_backend_rpc_free(ggml_backend_t backend) {
     ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *)backend->context;
+    const std::string endpoint = rpc_ctx->endpoint;
     delete rpc_ctx;
     delete backend;
+    release_unused_socket(endpoint);
 }
 
 static void ggml_backend_rpc_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
@@ -1218,7 +1313,9 @@ static void ggml_backend_rpc_synchronize(ggml_backend_t backend) {
     rpc_ctx->dispatcher->synchronize();
 }
 
-static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited) {
+static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher,
+                       std::vector<rpc_tensor> & tensors, std::unordered_set<ggml_tensor*> & visited,
+                       const std::unordered_set<const ggml_tensor*> & nodes) {
     if (tensor == nullptr) {
         return;
     }
@@ -1226,35 +1323,83 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
         return;
     }
     visited.insert(tensor);
-    for (int i = 0; i < GGML_MAX_SRC; i++) {
-        add_tensor(tensor->src[i], cgraph, dispatcher, tensors, visited);
+    // the server only executes the nodes of the graph, so anything else is a leaf here: it needs
+    // the metadata but not the ops that produced it. stopping the recursion keeps a subgraph from
+    // dragging in the whole upstream tensor chain of the token.
+    const bool is_node = nodes.find(tensor) != nodes.end();
+    if (is_node) {
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            add_tensor(tensor->src[i], cgraph, dispatcher, tensors, visited, nodes);
+        }
     }
-    add_tensor(tensor->view_src, cgraph, dispatcher, tensors, visited);
-    rpc_tensor result = serialize_tensor(tensor, dispatcher);
-    const size_t hash_pos = ggml_hash_find(&cgraph->visited_hash_set, tensor);
-    if (hash_pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, hash_pos)) {
-        result.use_count = cgraph->use_counts[hash_pos];
+    add_tensor(tensor->view_src, cgraph, dispatcher, tensors, visited, nodes);
+    rpc_tensor serialized = serialize_tensor(tensor, dispatcher);
+    // Upstream af5172627 (#27142): retain parent-graph counts, including consumers
+    // outside this Meta segment. A local edge recount would allow unsafe fusion.
+    const size_t pos = ggml_hash_find(&cgraph->visited_hash_set, tensor);
+    if (pos != GGML_HASHSET_FULL && ggml_bitset_get(cgraph->visited_hash_set.used, pos)) {
+        serialized.use_count = cgraph->use_counts[pos];
+        GGML_ASSERT(serialized.use_count >= 0);
     }
-    tensors.push_back(result);
+    if (!is_node) {
+        memset(serialized.src, 0, sizeof(serialized.src));
+    }
+    tensors.push_back(serialized);
 }
 
-static uint8_t * serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, size_t * output_size) {
+// registers node i of a graph rebuilt from the wire with the use count the client sent, so backend
+// fusion checks (ggml_node_get_use_count) see the same counts as on the client
+static void rpc_graph_set_use_count(ggml_cgraph * graph, uint32_t i,
+                                    const std::unordered_map<uint64_t, const rpc_tensor*> & tensor_ptrs, int64_t id) {
+    if (graph->nodes[i] == nullptr) {
+        return;
+    }
+    auto it = tensor_ptrs.find((uint64_t) id);
+    if (it == tensor_ptrs.end()) {
+        return;
+    }
+    const size_t hash_pos = ggml_hash_insert(&graph->visited_hash_set, graph->nodes[i]);
+    if (hash_pos != GGML_HASHSET_ALREADY_EXISTS) {
+        graph->use_counts[hash_pos] = it->second->use_count;
+    }
+}
+
+static bool graph_cache_size(uint32_t n_nodes, uint32_t n_tensors, size_t & bytes) {
+    if (n_nodes == 0 || n_nodes > INT32_MAX) {
+        return false;
+    }
+    const size_t graph_bytes = ggml_graph_overhead_custom(n_nodes, false);
+    const uint64_t tensors = uint64_t(n_nodes) + n_tensors;
+    if (tensors > (SIZE_MAX - graph_bytes)/ggml_tensor_overhead()) {
+        return false;
+    }
+    bytes = graph_bytes + size_t(tensors)*ggml_tensor_overhead();
+    return true;
+}
+
+static size_t serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher,
+                              uint64_t uid, std::vector<uint8_t> & output) {
     uint32_t n_nodes = cgraph->n_nodes;
     std::vector<rpc_tensor> tensors;
     std::unordered_set<ggml_tensor*> visited;
+    std::unordered_set<const ggml_tensor*> nodes;
+    nodes.reserve(n_nodes);
     for (uint32_t i = 0; i < n_nodes; i++) {
-        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited);
+        nodes.insert(cgraph->nodes[i]);
+    }
+    for (uint32_t i = 0; i < n_nodes; i++) {
+        add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited, nodes);
     }
     // serialization format:
     // | device (4 bytes) | uid (8 bytes) | n_nodes (4 bytes) | nodes (n_nodes * sizeof(uint64_t) | n_tensors (4 bytes) | tensors (n_tensors * sizeof(rpc_tensor)) |
     uint32_t n_tensors = tensors.size();
-    *output_size = 2*sizeof(uint32_t) + sizeof(uint64_t) + n_nodes * sizeof(uint64_t) + sizeof(uint32_t) + n_tensors * sizeof(rpc_tensor);
-    uint8_t * output = new uint8_t[*output_size]();
-    uint8_t * dest = output;
+    size_t output_size = 2*sizeof(uint32_t) + sizeof(uint64_t) + n_nodes * sizeof(uint64_t) + sizeof(uint32_t) + n_tensors * sizeof(rpc_tensor);
+    output.resize(output_size, 0);
+    uint8_t * dest = output.data();
     memcpy(dest, &device, sizeof(device));
     dest += sizeof(device);
-    memcpy(dest, &cgraph->uid, sizeof(cgraph->uid));
-    dest += sizeof(cgraph->uid);
+    memcpy(dest, &uid, sizeof(uid));
+    dest += sizeof(uid);
     memcpy(dest, &n_nodes, sizeof(n_nodes));
     dest += sizeof(n_nodes);
     for (uint32_t i = 0; i < n_nodes; i++) {
@@ -1265,34 +1410,45 @@ static uint8_t * serialize_graph(uint32_t device, const ggml_cgraph * cgraph, co
     dest += sizeof(n_tensors);
     rpc_tensor * out_tensors = (rpc_tensor *)dest;
     memcpy(out_tensors, tensors.data(), n_tensors * sizeof(rpc_tensor));
-    return output;
+    size_t arena_bytes = 0;
+    GGML_ASSERT(graph_cache_size(n_nodes, n_tensors, arena_bytes));
+    return arena_bytes;
+}
+
+void rpc_dispatcher::free_buffer(std::shared_ptr<rpc_msg_free_buffer_req> request) {
+    std::lock_guard<std::mutex> lock(connection->graph_mutex);
+    connection->graphs.clear();
+    send(RPC_CMD_FREE_BUFFER, request, sizeof(*request), nullptr, 0, nullptr, 0);
 }
 
 void rpc_dispatcher::graph_compute(uint32_t device, const ggml_cgraph * cgraph) {
-    std::lock_guard<std::mutex> lock(graph_mutex);
+    std::lock_guard<std::mutex> lock(connection->graph_mutex);
+    auto & cache = connection->graphs[device];
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_RPC_GRAPH_CACHE");
+        return !value || std::strcmp(value, "0") != 0;
+    }();
+    const uint64_t uid = enabled ? cgraph->uid : 0;
+
     GGML_ASSERT(cgraph->n_nodes > 0);
-    auto & device_graph_uids = graph_uids[device];
-    bool reuse = cgraph->uid != 0 && device_graph_uids.count(cgraph->uid) > 0;
-    LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, reuse: %s\n", __func__, device, cgraph->uid, cgraph->n_nodes, reuse ? "yes" : "no");
+    bool reuse = uid != 0 && cache.find(uid) != nullptr;
     if (reuse) {
         auto request = std::make_shared<rpc_msg_graph_recompute_req>();
         request->device = device;
-        request->uid    = cgraph->uid;
+        request->uid = uid;
         send_async(RPC_CMD_GRAPH_RECOMPUTE, request, sizeof(*request));
+        ++connection->replay;
     } else {
-        if (cgraph->uid != 0) {
-            if (device_graph_uids.size() >= GRAPH_CACHE_MAX) {
-                LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
-                        __func__, device, device_graph_uids.size());
-                device_graph_uids.clear();
-            }
-            device_graph_uids.insert(cgraph->uid);
+        auto input = std::make_shared<std::vector<uint8_t>>();
+        const size_t arena_bytes = serialize_graph(device, cgraph, this, uid, *input);
+        std::shared_ptr<const void> data(input, input->data());
+        send_async(RPC_CMD_GRAPH_COMPUTE, data, input->size());
+        ++connection->full;
+        if (cache.cacheable(uid, arena_bytes)) {
+            cache.insert(uid, arena_bytes);
+        } else {
+            ++connection->transient;
         }
-        size_t input_size = 0;
-        uint8_t * input = serialize_graph(device, cgraph, this, &input_size);
-        LOG_DBG2("[%s] serialized graph: %s\n", __func__, rpc_log_format_size(input_size).c_str());
-        std::shared_ptr<uint8_t> input_ptr(input, std::default_delete<uint8_t[]>());
-        send_async(RPC_CMD_GRAPH_COMPUTE, input_ptr, input_size);
     }
 }
 
@@ -1365,7 +1521,7 @@ ggml_backend_buffer_type_t ggml_backend_rpc_buffer_type(const char * endpoint, u
         /* .device    = */ device,
         /* .name      = */ buft_name,
         /* .alignment = */ alignment,
-        /* .max_size  = */ max_size
+        /* .max_size  = */ max_size,
     };
     auto reg = ggml_backend_rpc_add_server(endpoint);
     ggml_backend_buffer_type_t buft = new ggml_backend_buffer_type {
@@ -1406,6 +1562,986 @@ bool ggml_backend_is_rpc(ggml_backend_t backend) {
     return backend != NULL && ggml_guid_matches(backend->guid, ggml_backend_rpc_guid());
 }
 
+// Direct all-to-all mesh (tensor parallel allreduce without a reduction root)
+//
+// Every participant - each RPC server and, when it holds a shard, the coordinator itself -
+// runs the same ordered sequence of subgraphs. After each subgraph it reads its f32 partial
+// back, sends it straight to every other participant over its own link (the coordinator link
+// or the dedicated worker-to-worker link), receives theirs, and sums all of them in one fixed
+// rank order. Every copy is therefore bit-identical, and the sum order matches the coordinator
+// host reduction ((rank0 + rank2) + rank1), so outputs match that path exactly.
+//
+// Partials travel in pieces of at most one ND chunk, each piece sent to every link before the
+// matching piece is received from every link. Each link then carries at most one unacknowledged
+// chunk per direction between receives, which keeps the ND credit window from deadlocking when
+// both ends send at once.
+
+static constexpr uint32_t RPC_MESH_NO_RANK = UINT32_MAX;
+static constexpr size_t   RPC_MESH_PIECE   = RPC_ND_FRAME_SIZE - RPC_ND_FRAME_HEADER_SIZE;
+static constexpr int      RPC_MESH_CONNECT_TIMEOUT_MS = 30000;
+
+static_assert(RPC_MESH_PIECE % sizeof(float) == 0, "mesh pieces must contain complete float elements");
+
+static int64_t rpc_mesh_now_us() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// sends on the mesh links only post (GGML_RPC_MESH_ASYNC_SEND=0 waits for each completion)
+static const bool RPC_MESH_ASYNC_SEND = [] {
+    const char * value = std::getenv("GGML_RPC_MESH_ASYNC_SEND");
+    return !value || std::strcmp(value, "0") != 0;
+}();
+
+// GGML_RPC_MESH_PRIORITY=1 raises the scheduling priority of the threads that run sequences:
+// every reduction waits for the slowest rank, so scheduling jitter on any node stalls all of them
+static const bool RPC_MESH_PRIORITY = [] {
+    const char * value = std::getenv("GGML_RPC_MESH_PRIORITY");
+    return value && std::strcmp(value, "1") == 0;
+}();
+
+// GGML_RPC_MESH_PIPELINE=0 waits for each readback with a full synchronize instead of a device mark;
+// GGML_RPC_MESH_GATE=0 keeps marks but stops recording the next subgraph behind a host gate
+static const bool RPC_MESH_PIPELINE = [] {
+    const char * value = std::getenv("GGML_RPC_MESH_PIPELINE");
+    return !value || std::strcmp(value, "0") != 0;
+}();
+static const int RPC_MESH_DEBUG_SYNC = [] { // debug: 1 = synchronize after each mark wait
+    const char * value = std::getenv("GGML_RPC_MESH_DEBUG_SYNC");
+    return value ? std::atoi(value) : 0;
+}();
+static const bool RPC_MESH_GATE = [] {
+    const char * value = std::getenv("GGML_RPC_MESH_GATE");
+    return !value || std::strcmp(value, "0") != 0;
+}();
+
+// GGML_RPC_MESH_PREARM=0 records each step's readback + mark at the start of the next iteration (as
+// before) instead of right behind its graph, which splits a step across two device submissions
+static const bool RPC_MESH_PREARM = [] {
+    const char * value = std::getenv("GGML_RPC_MESH_PREARM");
+    return !value || std::strcmp(value, "0") != 0;
+}();
+
+// Half duplex (default; GGML_RPC_MESH_HALF_DUPLEX=0 disables): on each link the lower rank sends
+// first and the higher rank replies only after receiving. The USB4 NetworkDirect provider stalls
+// ~200 ms (in >0.1% of exchanges) when both directions of a connection carry traffic at the same
+// time; this never lets them overlap, at the cost of a second one-way hop per exchange.
+static const bool RPC_MESH_HALF_DUPLEX = [] {
+    const char * value = std::getenv("GGML_RPC_MESH_HALF_DUPLEX");
+    return !value || std::strcmp(value, "0") != 0;
+}();
+
+// Ring reduction of large partials (default; GGML_RPC_MESH_RING=0 falls back to the per-piece
+// exchange). Partials of more than one piece (prompt processing) on three ranks are reduced with a
+// reduce-scatter + all-gather: each rank owns a third of the vector and sums it in the fixed rank
+// order, so every rank still gets bit-identical sums. The four phases alternate the ring direction
+// (r -> r+1, then r -> r-1, twice) and a rank only sends on the link it has just finished receiving
+// on, so like half duplex no link ever carries both directions at once; but each link moves 4/3 of
+// the partial in streamed pieces instead of two serialized copies with a round trip per piece.
+// f32 wire only (GGML_RPC_MESH_WIRE keeps the per-piece exchange).
+static const bool RPC_MESH_RING = [] {
+    const char * value = std::getenv("GGML_RPC_MESH_RING");
+    return !value || std::strcmp(value, "0") != 0;
+}();
+
+// Star exchange (default; GGML_RPC_MESH_STAR=0 restores the all-to-all exchange): single-piece
+// (decode) partials are reduced through a root, the coordinator (the last rank). Every other rank
+// sends its partial to the root, which sums all of them in the fixed rank order and sends the sum
+// back. Each rank sends and receives one message per step, each link carries one direction at a
+// time and the worker-to-worker link is not used, so the critical path is one hop to the root and
+// one back (on the USB4 cluster the root is also the node that sends fastest). Sums stay bit-identical
+// on every rank.
+static const bool RPC_MESH_STAR = [] {
+    const char * value = std::getenv("GGML_RPC_MESH_STAR");
+    return !value || std::strcmp(value, "0") != 0;
+}();
+
+// GGML_RPC_MESH_WIRE=f16|bf16 sends partials at half size (opt-in; not bit-identical to f32). Ranks
+// still hold identical sums: the star root adds the rounded partials to its own exact one and returns
+// the f32 sum, the ring owner of a third keeps the rounded sum it sends, and the all-to-all exchange
+// sums the rounded values (its own included) on every rank in the same order.
+static const int RPC_MESH_WIRE = [] { // 0 = f32, 1 = f16, 2 = bf16
+    const char * value = std::getenv("GGML_RPC_MESH_WIRE");
+    if (value && std::strcmp(value, "f16") == 0)  return 1;
+    if (value && std::strcmp(value, "bf16") == 0) return 2;
+    return 0;
+}();
+
+static const uint64_t RPC_MESH_STATS = [] {
+    const char * value = std::getenv("GGML_RPC_MESH_STATS");
+    return value ? strtoull(value, nullptr, 10) : 0ull;
+}();
+
+struct rpc_mesh_link {
+    uint32_t   rank;
+    socket_ptr sock;
+};
+
+// f32 <-> f16 for the mesh wire format with the F16C instructions when the CPU has them (the generic
+// ggml row conversions are scalar, ~1.3 ms for a prompt-processing partial). Both round to nearest even.
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64))
+#define RPC_MESH_F16C 1
+static const bool rpc_mesh_has_f16c = [] {
+    int info[4] = {};
+#ifdef _WIN32
+    __cpuid(info, 1);
+#else
+    __cpuid(1, info[0], info[1], info[2], info[3]);
+#endif
+    return ((info[2] >> 28) & 1) && ((info[2] >> 29) & 1); // AVX and F16C
+}();
+
+__attribute__((target("avx,f16c"))) static void rpc_mesh_f32_to_f16_f16c(const float * x, uint16_t * y, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm_storeu_si128((__m128i *) (y + i), _mm256_cvtps_ph(_mm256_loadu_ps(x + i), _MM_FROUND_TO_NEAREST_INT));
+    }
+    if (i < n) {
+        ggml_fp32_to_fp16_row(x + i, (ggml_fp16_t *) (y + i), (int64_t) (n - i));
+    }
+}
+
+__attribute__((target("avx,f16c"))) static void rpc_mesh_f16_to_f32_f16c(const uint16_t * y, float * x, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(x + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (y + i))));
+    }
+    if (i < n) {
+        ggml_fp16_to_fp32_row((const ggml_fp16_t *) (y + i), x + i, (int64_t) (n - i));
+    }
+}
+#endif
+
+struct rpc_mesh_rank {
+    ggml_backend_t             backend = nullptr;
+    uint32_t                   rank    = 0;
+    std::vector<rpc_mesh_link> links;
+    std::vector<uint32_t>      order;  // summation order over ranks
+
+    // host staging [local | sum0 | sum1]; pinned when the device offers a host buffer type, so
+    // the readback and the upload record plain copies instead of synchronous staging round-trips
+    ggml_backend_buffer_ptr           pinned;
+    std::vector<uint8_t>              plain;
+    uint8_t *                         base = nullptr;
+    size_t                            cap  = 0;
+    std::vector<std::vector<uint8_t>> rx;  // indexed by rank
+    std::vector<uint16_t>             tx16; // own partial in the wire format (RPC_MESH_WIRE != 0)
+    std::vector<float>                dec;  // decode scratch for the sum
+
+    // optional device-side host gate (Vulkan): lets the next subgraph be recorded and submitted
+    // while the exchange of the previous partial is still in flight
+    void * (*gate_close)(ggml_backend_t) = nullptr;
+    void   (*gate_open)(ggml_backend_t, void *) = nullptr;
+    // optional device-side completion marks (Vulkan): wait for a readback without a full synchronize
+    void * (*mark)(ggml_backend_t) = nullptr;
+    void   (*mark_wait)(ggml_backend_t, void *) = nullptr;
+
+    // a single-piece partial that has been sent but not yet received from the peers
+    ggml_tensor * pending      = nullptr;
+    size_t        pending_step = 0;
+
+    uint64_t n_ar = 0, n_seq = 0, n_gated = 0;
+    // per-step samples for GGML_RPC_MESH_STATS percentiles (pipelined path only):
+    //   gpu = previous gate open -> this step's partial visible on the host (gate latency + compute + mark latency)
+    //   xch = partial visible -> all peers' partials received
+    std::vector<float> s_gpu[2], s_xch[2]; // [step parity]: one attention and one FFN/MoE allreduce per layer
+    std::vector<float> s_cmp[2];           // GPU execution of the step's graph, from device wall-clock stamps
+    std::vector<double>   step_exec_sum;   // per step index: summed graph exec (us) and count, for the slowest-steps list
+    std::vector<uint32_t> step_exec_n;
+    float  max_xch = 0, max_gpu = 0;       // slowest exchange / GPU phase in the window and their step
+    size_t max_xch_step = 0, max_gpu_step = 0, max_xch_S = 0;
+    int64_t t_last_open = 0;
+    // queue each step's readback + mark right behind its graph (one device submission per step);
+    // only for backends whose marks don't flush on their own (ROCm/CUDA)
+    bool prearm = false;
+    // optional device wall-clock stamps (HIP): slot 2*i = before graph i, 2*i+1 = after it
+    static constexpr size_t STAMP_STEPS = 4096;
+    void     (*stamp)(ggml_backend_t, uint64_t *) = nullptr;
+    uint64_t * stamps    = nullptr;
+    double     stamp_mhz = 0.0;
+    int64_t  t_get = 0, t_send = 0, t_xchg = 0, t_sum = 0, t_seq = 0;
+    int64_t  t_launch = 0, t_gap = 0, t_last_end = 0;
+    uint64_t n_launch = 0;
+    std::vector<int64_t> t_wait; // per link: time blocked receiving from that rank
+
+    rpc_mesh_rank(ggml_backend_t backend, uint32_t rank, uint32_t nranks) : backend(backend), rank(rank), rx(nranks) {
+        order.push_back(0);
+        if (nranks > 1) {
+            order.push_back(nranks - 1);
+        }
+        for (uint32_t r = 1; r + 1 < nranks; r++) {
+            order.push_back(r);
+        }
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        if (RPC_MESH_PIPELINE) {
+            mark      = (void * (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_mark");
+            mark_wait = (void (*)(ggml_backend_t, void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_mark_wait");
+            if (!mark || !mark_wait) {
+                mark      = nullptr;
+                mark_wait = nullptr;
+            }
+        }
+        {
+            const char * bname = ggml_backend_name(backend);
+            prearm = RPC_MESH_PREARM && (std::strncmp(bname, "ROCm", 4) == 0 || std::strncmp(bname, "CUDA", 4) == 0);
+        }
+        if (RPC_MESH_STATS) {
+            auto stamp_alloc = (void * (*)(ggml_backend_t, size_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_gpu_stamp_alloc");
+            auto stamp_mhz_fn = (double (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_gpu_stamp_mhz");
+            stamp = (void (*)(ggml_backend_t, uint64_t *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_gpu_stamp");
+            if (stamp && stamp_alloc && stamp_mhz_fn) {
+                stamps    = (uint64_t *) stamp_alloc(backend, 2*STAMP_STEPS);
+                stamp_mhz = stamp_mhz_fn(backend);
+            }
+            if (!stamps || stamp_mhz <= 0.0) {
+                stamp = nullptr;
+            }
+        }
+        if (mark && RPC_MESH_GATE) {
+            gate_close = (void * (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_gate_close");
+            gate_open  = (void (*)(ggml_backend_t, void *)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_host_gate_open");
+            if (!gate_close || !gate_open) {
+                gate_close = nullptr;
+                gate_open  = nullptr;
+            }
+        }
+    }
+
+    ~rpc_mesh_rank() {
+        if (backend) {
+            ggml_backend_synchronize(backend); // the last upload may still read the sum buffer
+        }
+    }
+
+    bool reserve(size_t bytes) {
+        if (bytes <= cap) {
+            return true;
+        }
+        ggml_backend_synchronize(backend);
+        pinned.reset();
+        plain.clear();
+        base = nullptr;
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+        if (buft) {
+            pinned.reset(ggml_backend_buft_alloc_buffer(buft, 3*bytes));
+            if (pinned) {
+                base = (uint8_t *) ggml_backend_buffer_get_base(pinned.get());
+            }
+        }
+        if (!base) {
+            plain.resize(3*bytes);
+            base = plain.data();
+        }
+        for (const auto & l : links) {
+            rx[l.rank].resize(bytes);
+        }
+        if (RPC_MESH_WIRE) {
+            tx16.resize(bytes/sizeof(float));
+            dec.resize(bytes/sizeof(float));
+        }
+        cap = bytes;
+        return true;
+    }
+
+    float * sum_buf(size_t step) {
+        return (float *) (base + (1 + (step & 1))*cap);
+    }
+
+    // Reads the partial back once the subgraph that produced it has finished.
+    bool readback(ggml_tensor * node) {
+        const size_t bytes = ggml_nbytes(node);
+        if (!reserve(bytes)) {
+            return false;
+        }
+        const int64_t t0 = rpc_mesh_now_us();
+        if (node->flags & GGML_TENSOR_FLAG_COMPUTE) {
+            ggml_backend_tensor_get_async(backend, node, base, 0, bytes);
+            ggml_backend_synchronize(backend);
+        } else {
+            memset(base, 0, bytes); // zero-sized slice: contributes nothing but still receives the sum
+        }
+        t_get += rpc_mesh_now_us() - t0;
+        if (t_wait.size() != links.size()) {
+            t_wait.assign(links.size(), 0);
+        }
+        return true;
+    }
+
+    // the bytes that go on the wire for the f32 piece [off, off + n) of `base`; converts it first
+    // when a half-size wire format is used
+    const uint8_t * wire_piece(size_t off, size_t n, size_t & woff, size_t & wn) {
+        if (!RPC_MESH_WIRE) {
+            woff = off;
+            wn   = n;
+            return base + off;
+        }
+        const size_t i0 = off/sizeof(float), cnt = n/sizeof(float);
+        wire_encode((const float *) base + i0, tx16.data() + i0, cnt);
+        woff = i0*sizeof(uint16_t);
+        wn   = cnt*sizeof(uint16_t);
+        return (const uint8_t *) tx16.data() + woff;
+    }
+
+    static size_t wire_bytes(size_t n) {
+        return RPC_MESH_WIRE ? n/sizeof(float)*sizeof(uint16_t) : n;
+    }
+
+    static void wire_encode(const float * x, uint16_t * y, size_t n) {
+#ifdef RPC_MESH_F16C
+        if (RPC_MESH_WIRE == 1 && rpc_mesh_has_f16c) {
+            rpc_mesh_f32_to_f16_f16c(x, y, n);
+            return;
+        }
+#endif
+        if (RPC_MESH_WIRE == 1) {
+            ggml_fp32_to_fp16_row(x, (ggml_fp16_t *) y, (int64_t) n);
+        } else {
+            ggml_fp32_to_bf16_row(x, (ggml_bf16_t *) y, (int64_t) n);
+        }
+    }
+
+    static void wire_decode(const uint16_t * y, float * x, size_t n) {
+#ifdef RPC_MESH_F16C
+        if (RPC_MESH_WIRE == 1 && rpc_mesh_has_f16c) {
+            rpc_mesh_f16_to_f32_f16c(y, x, n);
+            return;
+        }
+#endif
+        if (RPC_MESH_WIRE == 1) {
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) y, x, (int64_t) n);
+        } else {
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) y, x, (int64_t) n);
+        }
+    }
+
+    bool send_piece(size_t off, size_t n) {
+        const int64_t t0 = rpc_mesh_now_us();
+        size_t woff, wn;
+        const uint8_t * src = wire_piece(off, n, woff, wn);
+        for (auto & l : links) {
+            if (!l.sock->send_data(src, wn)) {
+                GGML_LOG_ERROR("[RPC mesh] rank %u: send to rank %u failed\n", rank, l.rank);
+                return false;
+            }
+        }
+        const int64_t dt = rpc_mesh_now_us() - t0;
+        t_send += dt;
+        t_xchg += dt;
+        return true;
+    }
+
+    // send + receive one piece with every peer
+    bool exchange_piece(size_t off, size_t n) {
+        if (!RPC_MESH_HALF_DUPLEX) {
+            return send_piece(off, n) && recv_piece(off, n);
+        }
+        int64_t t0 = rpc_mesh_now_us();
+        size_t woff, wn;
+        const uint8_t * src = wire_piece(off, n, woff, wn);
+        for (auto & l : links) {
+            if (rank < l.rank && !l.sock->send_data(src, wn)) {
+                GGML_LOG_ERROR("[RPC mesh] rank %u: send to rank %u failed\n", rank, l.rank);
+                return false;
+            }
+        }
+        int64_t t1 = rpc_mesh_now_us();
+        t_send += t1 - t0;
+        t_xchg += t1 - t0;
+        t0 = t1;
+        for (size_t k = 0; k < links.size(); k++) {
+            auto & l = links[k];
+            if (!l.sock->recv_data(rx[l.rank].data() + woff, wn)) {
+                GGML_LOG_ERROR("[RPC mesh] rank %u: receive from rank %u failed\n", rank, l.rank);
+                return false;
+            }
+            t1 = rpc_mesh_now_us();
+            t_wait[k] += t1 - t0;
+            t_xchg    += t1 - t0;
+            t0 = t1;
+            if (rank > l.rank) {
+                if (!l.sock->send_data(src, wn)) {
+                    GGML_LOG_ERROR("[RPC mesh] rank %u: send to rank %u failed\n", rank, l.rank);
+                    return false;
+                }
+                t1 = rpc_mesh_now_us();
+                t_send += t1 - t0;
+                t_xchg += t1 - t0;
+                t0 = t1;
+            }
+        }
+        return true;
+    }
+
+    bool recv_piece(size_t off, size_t n) {
+        int64_t t0 = rpc_mesh_now_us();
+        const size_t woff = RPC_MESH_WIRE ? off/sizeof(float)*sizeof(uint16_t) : off;
+        const size_t wn   = wire_bytes(n);
+        for (size_t k = 0; k < links.size(); k++) {
+            auto & l = links[k];
+            if (!l.sock->recv_data(rx[l.rank].data() + woff, wn)) {
+                GGML_LOG_ERROR("[RPC mesh] rank %u: receive from rank %u failed\n", rank, l.rank);
+                return false;
+            }
+            const int64_t t1 = rpc_mesh_now_us();
+            t_wait[k] += t1 - t0;
+            t_xchg    += t1 - t0;
+            t0 = t1;
+        }
+        return true;
+    }
+
+    // Sums all partials in the fixed rank order into the step's sum buffer.
+    void sum(size_t bytes, size_t step) {
+        const int64_t t0 = rpc_mesh_now_us();
+        const size_t count = bytes/sizeof(float);
+        auto src = [&](uint32_t r) -> const float * {
+            return (const float *) (r == rank ? base : rx[r].data());
+        };
+        float * out = sum_buf(step);
+        if (RPC_MESH_WIRE) {
+            // every rank sums the same rounded values (its own included) in the same order
+            auto decode = [&](uint32_t r, float * dst) {
+                const uint16_t * w = r == rank ? tx16.data() : (const uint16_t *) rx[r].data();
+                wire_decode(w, dst, count);
+            };
+            decode(order[0], out);
+            for (size_t k = 1; k < order.size(); k++) {
+                decode(order[k], dec.data());
+                for (size_t i = 0; i < count; i++) {
+                    out[i] = out[i] + dec[i];
+                }
+            }
+        } else {
+            memcpy(out, src(order[0]), bytes);
+            for (size_t k = 1; k < order.size(); k++) {
+                const float * p = src(order[k]);
+                for (size_t i = 0; i < count; i++) {
+                    out[i] = out[i] + p[i];
+                }
+            }
+        }
+        t_sum += rpc_mesh_now_us() - t0;
+        n_ar++;
+    }
+
+    // One ring phase: streams [so, so + sn) of `src` to links[ks] while receiving [ro, ro + rn) of
+    // `dst` from links[kr], alternating one piece each way so no link backs up more than a piece.
+    bool ring_phase(const uint8_t * src, size_t so, size_t sn, size_t ks, uint8_t * dst, size_t ro, size_t rn, size_t kr) {
+        int64_t t0 = rpc_mesh_now_us();
+        for (size_t s = 0, r = 0; s < sn || r < rn; ) {
+            if (s < sn) {
+                const size_t n = std::min(RPC_MESH_PIECE, sn - s);
+                if (!links[ks].sock->send_data(src + so + s, n)) {
+                    GGML_LOG_ERROR("[RPC mesh] rank %u: send to rank %u failed\n", rank, links[ks].rank);
+                    return false;
+                }
+                s += n;
+                const int64_t t1 = rpc_mesh_now_us();
+                t_send += t1 - t0;
+                t_xchg += t1 - t0;
+                t0 = t1;
+            }
+            if (r < rn) {
+                const size_t n = std::min(RPC_MESH_PIECE, rn - r);
+                if (!links[kr].sock->recv_data(dst + ro + r, n)) {
+                    GGML_LOG_ERROR("[RPC mesh] rank %u: receive from rank %u failed\n", rank, links[kr].rank);
+                    return false;
+                }
+                r += n;
+                const int64_t t1 = rpc_mesh_now_us();
+                t_wait[kr] += t1 - t0;
+                t_xchg     += t1 - t0;
+                t0 = t1;
+            }
+        }
+        return true;
+    }
+
+    bool star_ok(size_t bytes) const {
+        return RPC_MESH_STAR && bytes <= RPC_MESH_PIECE && links.size() + 1 == rx.size();
+    }
+
+    // Single-piece allreduce through the root (see GGML_RPC_MESH_STAR) into the step's sum buffer.
+    // With GGML_RPC_MESH_WIRE the partials travel to the root at half size; the root adds them to its
+    // own exact partial and returns the f32 sum, so every rank still holds the same values.
+    bool star_exchange(size_t bytes, size_t step) {
+        const uint32_t root = (uint32_t) rx.size() - 1;
+        float * out = sum_buf(step);
+        const size_t wn = wire_bytes(bytes);
+        int64_t t0 = rpc_mesh_now_us();
+        if (rank != root) {
+            size_t k = 0;
+            while (k < links.size() && links[k].rank != root) {
+                k++;
+            }
+            if (k == links.size()) {
+                GGML_LOG_ERROR("[RPC mesh] rank %u: no link to root rank %u\n", rank, root);
+                return false;
+            }
+            size_t woff, wlen;
+            const uint8_t * src = wire_piece(0, bytes, woff, wlen);
+            if (!links[k].sock->send_data(src, wlen)) {
+                GGML_LOG_ERROR("[RPC mesh] rank %u: send to rank %u failed\n", rank, root);
+                return false;
+            }
+            int64_t t1 = rpc_mesh_now_us();
+            t_send += t1 - t0;
+            t_xchg += t1 - t0;
+            t0 = t1;
+            if (!links[k].sock->recv_data(out, bytes)) {
+                GGML_LOG_ERROR("[RPC mesh] rank %u: receive from rank %u failed\n", rank, root);
+                return false;
+            }
+            t1 = rpc_mesh_now_us();
+            t_wait[k] += t1 - t0;
+            t_xchg    += t1 - t0;
+            n_ar++;
+            return true;
+        }
+        for (size_t k = 0; k < links.size(); k++) {
+            if (!links[k].sock->recv_data(rx[links[k].rank].data(), wn)) {
+                GGML_LOG_ERROR("[RPC mesh] rank %u: receive from rank %u failed\n", rank, links[k].rank);
+                return false;
+            }
+            const int64_t t1 = rpc_mesh_now_us();
+            t_wait[k] += t1 - t0;
+            t_xchg    += t1 - t0;
+            t0 = t1;
+        }
+        if (RPC_MESH_WIRE) {
+            const size_t count = bytes/sizeof(float);
+            for (size_t k = 0; k < order.size(); k++) {
+                const float * p = (const float *) base;
+                if (order[k] != rank) {
+                    wire_decode((const uint16_t *) rx[order[k]].data(), dec.data(), count);
+                    p = dec.data();
+                }
+                if (k == 0) {
+                    memcpy(out, p, bytes);
+                } else {
+                    for (size_t i = 0; i < count; i++) {
+                        out[i] = out[i] + p[i];
+                    }
+                }
+            }
+            t_sum += rpc_mesh_now_us() - t0;
+            n_ar++;
+        } else {
+            sum(bytes, step);
+        }
+        t0 = rpc_mesh_now_us();
+        for (auto & l : links) {
+            if (!l.sock->send_data(out, bytes)) {
+                GGML_LOG_ERROR("[RPC mesh] rank %u: send to rank %u failed\n", rank, l.rank);
+                return false;
+            }
+        }
+        const int64_t dt = rpc_mesh_now_us() - t0;
+        t_send += dt;
+        t_xchg += dt;
+        return true;
+    }
+
+    bool ring_ok(size_t bytes) const {
+        return RPC_MESH_RING && bytes > RPC_MESH_PIECE && rx.size() == 3 && links.size() == 2;
+    }
+
+    // Reduce-scatter + all-gather of the partial in `base` over the three-rank ring (see
+    // GGML_RPC_MESH_RING) into the step's sum buffer.
+    bool ring_allreduce(size_t bytes, size_t step) {
+        if (RPC_MESH_WIRE) {
+            return ring_allreduce_wire(bytes, step);
+        }
+        const uint32_t nx = (rank + 1) % 3, pv = (rank + 2) % 3;
+        const size_t kn = links[0].rank == nx ? 0 : 1, kp = 1 - kn;
+        const size_t count = bytes/sizeof(float);
+        auto lo  = [&](uint32_t r) { return count*r/3*sizeof(float); }; // rank r owns [lo(r), lo(r + 1))
+        auto len = [&](uint32_t r) { return lo(r + 1) - lo(r); };
+        uint8_t * out = (uint8_t *) sum_buf(step);
+        // reduce-scatter: the next rank's third goes to it, then the previous rank's third to it
+        if (!ring_phase(base, lo(nx), len(nx), kn, rx[pv].data(), lo(rank), len(rank), kp) ||
+            !ring_phase(base, lo(pv), len(pv), kp, rx[nx].data(), lo(rank), len(rank), kn)) {
+            return false;
+        }
+        const int64_t t0 = rpc_mesh_now_us();
+        {
+            auto src = [&](uint32_t r) -> const float * {
+                return (const float *) (r == rank ? base : rx[r].data());
+            };
+            const size_t i0 = lo(rank)/sizeof(float), i1 = lo(rank + 1)/sizeof(float);
+            float * o = (float *) out;
+            memcpy(o + i0, src(order[0]) + i0, len(rank));
+            for (size_t k = 1; k < order.size(); k++) {
+                const float * p = src(order[k]);
+                for (size_t i = i0; i < i1; i++) {
+                    o[i] = o[i] + p[i];
+                }
+            }
+        }
+        t_sum += rpc_mesh_now_us() - t0;
+        n_ar++;
+        // all-gather: the own summed third goes to the next rank, then to the previous one
+        return ring_phase(out, lo(rank), len(rank), kn, out, lo(pv), len(pv), kp) &&
+               ring_phase(out, lo(rank), len(rank), kp, out, lo(nx), len(nx), kn);
+    }
+
+    // ring_allreduce with GGML_RPC_MESH_WIRE: the thirds travel at half size in both halves of the ring.
+    // The owner sums its own exact partial with the others' rounded ones and keeps the rounded sum it
+    // sends, so every rank holds the same values.
+    bool ring_allreduce_wire(size_t bytes, size_t step) {
+        const uint32_t nx = (rank + 1) % 3, pv = (rank + 2) % 3;
+        const size_t kn = links[0].rank == nx ? 0 : 1, kp = 1 - kn;
+        const size_t count = bytes/sizeof(float);
+        const size_t es = sizeof(uint16_t);
+        auto lo  = [&](uint32_t r) { return count*r/3; }; // in elements; rank r owns [lo(r), lo(r + 1))
+        auto len = [&](uint32_t r) { return lo(r + 1) - lo(r); };
+        const float * own = (const float *) base;
+        float *       out = sum_buf(step);
+        uint16_t *    w   = tx16.data();
+        int64_t t0 = rpc_mesh_now_us();
+        wire_encode(own + lo(nx), w + lo(nx), len(nx));
+        wire_encode(own + lo(pv), w + lo(pv), len(pv));
+        t_sum += rpc_mesh_now_us() - t0;
+        // reduce-scatter: the next rank's third goes to it, then the previous rank's third to it
+        if (!ring_phase((const uint8_t *) w, lo(nx)*es, len(nx)*es, kn, rx[pv].data(), lo(rank)*es, len(rank)*es, kp) ||
+            !ring_phase((const uint8_t *) w, lo(pv)*es, len(pv)*es, kp, rx[nx].data(), lo(rank)*es, len(rank)*es, kn)) {
+            return false;
+        }
+        t0 = rpc_mesh_now_us();
+        const size_t i0 = lo(rank), n = len(rank);
+        for (size_t k = 0; k < order.size(); k++) {
+            const float * p = own + i0;
+            if (order[k] != rank) {
+                wire_decode((const uint16_t *) rx[order[k]].data() + i0, dec.data() + i0, n);
+                p = dec.data() + i0;
+            }
+            if (k == 0) {
+                memcpy(out + i0, p, n*sizeof(float));
+            } else {
+                for (size_t i = 0; i < n; i++) {
+                    out[i0 + i] = out[i0 + i] + p[i];
+                }
+            }
+        }
+        wire_encode(out + i0, w + i0, n);
+        wire_decode(w + i0, out + i0, n);
+        t_sum += rpc_mesh_now_us() - t0;
+        n_ar++;
+        // all-gather: the own rounded third goes to the next rank, then to the previous one
+        if (!ring_phase((const uint8_t *) w, i0*es, n*es, kn, rx[pv].data(), lo(pv)*es, len(pv)*es, kp) ||
+            !ring_phase((const uint8_t *) w, i0*es, n*es, kp, rx[nx].data(), lo(nx)*es, len(nx)*es, kn)) {
+            return false;
+        }
+        t0 = rpc_mesh_now_us();
+        wire_decode((const uint16_t *) rx[pv].data() + lo(pv), out + lo(pv), len(pv));
+        wire_decode((const uint16_t *) rx[nx].data() + lo(nx), out + lo(nx), len(nx));
+        t_sum += rpc_mesh_now_us() - t0;
+        return true;
+    }
+
+    // Reduces the f32 tensor `node` (the last node of the subgraph just enqueued on `backend`)
+    // across all ranks and enqueues the upload of the sum back into it.
+    bool allreduce(ggml_tensor * node, size_t step) {
+        const size_t bytes = ggml_nbytes(node);
+        if (!readback(node)) {
+            return false;
+        }
+        if (ring_ok(bytes)) {
+            if (!ring_allreduce(bytes, step)) {
+                return false;
+            }
+            ggml_backend_tensor_set_async(backend, node, sum_buf(step), 0, bytes);
+            return true;
+        }
+        for (size_t off = 0; off < bytes; off += RPC_MESH_PIECE) {
+            const size_t n = std::min(RPC_MESH_PIECE, bytes - off);
+            if (!exchange_piece(off, n)) {
+                return false;
+            }
+        }
+        sum(bytes, step);
+        ggml_backend_tensor_set_async(backend, node, sum_buf(step), 0, bytes);
+        return true;
+    }
+
+    // enqueues one subgraph of the sequence; the CPU recording time is on the critical path
+    // unless a host gate lets it overlap the exchange
+    bool launch(ggml_cgraph * graph, size_t idx = SIZE_MAX) {
+        const int64_t t0 = rpc_mesh_now_us();
+        const bool stamped = stamp && idx != SIZE_MAX;
+        if (stamped) {
+            stamp(backend, &stamps[2*(idx % STAMP_STEPS)]);
+        }
+        const bool ok = ggml_backend_graph_compute_async(backend, graph) == GGML_STATUS_SUCCESS;
+        if (stamped) {
+            stamp(backend, &stamps[2*(idx % STAMP_STEPS) + 1]);
+        }
+        t_launch += rpc_mesh_now_us() - t0;
+        n_launch++;
+        return ok;
+    }
+
+    // Runs subgraph `s` of a sequence, then starts the allreduce of its last node if `has_ar`.
+    // A single-piece partial is only sent here; it is received and summed while the next
+    // subgraph is being recorded behind a closed host gate. `may_gate` must only be set for a
+    // graph this backend has run before, so recording it cannot need to wait for the device
+    // (buffer growth), which would deadlock behind the gate.
+    bool step(ggml_cgraph * graph, size_t s, bool has_ar, bool may_gate) {
+        if (pending) {
+            ggml_tensor * node = pending;
+            const size_t bytes = ggml_nbytes(node);
+            pending = nullptr;
+            if (gate_close && may_gate) {
+                void * gate = gate_close(backend);
+                ggml_backend_tensor_set_async(backend, node, sum_buf(pending_step), 0, bytes);
+                bool ok = launch(graph) && recv_piece(0, bytes);
+                if (ok) {
+                    sum(bytes, pending_step);
+                }
+                gate_open(backend, gate); // always: the device must never be left waiting
+                n_gated++;
+                if (!ok) {
+                    return false;
+                }
+            } else {
+                if (!recv_piece(0, bytes)) {
+                    return false;
+                }
+                sum(bytes, pending_step);
+                ggml_backend_tensor_set_async(backend, node, sum_buf(pending_step), 0, bytes);
+                if (!launch(graph)) {
+                    return false;
+                }
+            }
+        } else if (!launch(graph)) {
+            return false;
+        }
+        if (!has_ar) {
+            return true;
+        }
+        ggml_tensor * node = graph->nodes[graph->n_nodes - 1];
+        if (ggml_nbytes(node) > RPC_MESH_PIECE) {
+            return allreduce(node, s);
+        }
+        if (!readback(node) || !send_piece(0, ggml_nbytes(node))) {
+            return false;
+        }
+        pending      = node;
+        pending_step = s;
+        return true;
+    }
+
+    // Runs a whole sequence. With host marks and gates the device never idles on the host's
+    // recording: while subgraph s computes, its readback is queued behind it, the upload of its
+    // (not yet computed) sum and subgraph s+1 are recorded behind a closed gate, and only then
+    // does the host wait for the partial, exchange it, sum it and open the gate.
+    // seen[s] must only be set for graphs this backend has run before (see step()).
+    bool run(const std::vector<ggml_cgraph *> & graphs, const std::vector<uint8_t> & has_ar, const std::vector<uint8_t> & seen) {
+        const size_t S = graphs.size();
+        t_last_open = 0; // the first step of a sequence follows the coordinator's per-token gap
+        if (!mark) {
+            for (size_t s = 0; s < S; s++) {
+                if (!step(graphs[s], s, has_ar[s] != 0, seen[s] != 0)) {
+                    return false;
+                }
+            }
+            return finish();
+        }
+        if (S == 0 || !launch(graphs[0], 0)) {
+            return S == 0;
+        }
+        void * pre_mark = nullptr;     // readback + mark already queued behind graph pre_step
+        size_t pre_step = SIZE_MAX;
+        for (size_t s = 0; s < S; s++) {
+            const bool has_next = s + 1 < S;
+            if (!has_ar[s]) {
+                if (has_next && !launch(graphs[s + 1])) {
+                    return false;
+                }
+                continue;
+            }
+            ggml_tensor * node = graphs[s]->nodes[graphs[s]->n_nodes - 1];
+            const size_t bytes = ggml_nbytes(node);
+            if (bytes > RPC_MESH_PIECE) {
+                if (!allreduce(node, s) || (has_next && !launch(graphs[s + 1]))) {
+                    return false;
+                }
+                continue;
+            }
+            if (!reserve(bytes)) {
+                return false;
+            }
+            if (t_wait.size() != links.size()) {
+                t_wait.assign(links.size(), 0);
+            }
+            const bool computed = (node->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+            void * m = nullptr;
+            if (pre_step == s) {
+                m = pre_mark;          // queued behind graph s in the previous iteration
+                pre_step = SIZE_MAX;
+            } else if (computed) {
+                ggml_backend_tensor_get_async(backend, node, base, 0, bytes);
+                m = mark(backend);
+            } else {
+                memset(base, 0, bytes);
+            }
+            void * gate = nullptr;
+            if (gate_close && has_next && seen[s + 1]) {
+                gate = gate_close(backend);
+                ggml_backend_tensor_set_async(backend, node, sum_buf(s), 0, bytes);
+                if (!launch(graphs[s + 1], s + 1)) {
+                    gate_open(backend, gate);
+                    return false;
+                }
+                n_gated++;
+                // queue step s+1's readback + mark behind its graph so the step is one submission. The
+                // staging buffer is still being read for step s, but the device only writes it once
+                // gate s+1 opens, after this step's partial has been sent and summed.
+                if (prearm && has_ar[s + 1]) {
+                    ggml_tensor * next = graphs[s + 1]->nodes[graphs[s + 1]->n_nodes - 1];
+                    const size_t next_bytes = ggml_nbytes(next);
+                    if ((next->flags & GGML_TENSOR_FLAG_COMPUTE) && next_bytes <= RPC_MESH_PIECE && next_bytes <= cap) {
+                        ggml_backend_tensor_get_async(backend, next, base, 0, next_bytes);
+                        pre_mark = mark(backend);
+                        pre_step = s + 1;
+                    }
+                }
+            }
+            const int64_t t0 = rpc_mesh_now_us();
+            if (m) {
+                mark_wait(backend, m);
+                if (RPC_MESH_DEBUG_SYNC == 1 && !gate) {
+                    ggml_backend_synchronize(backend);
+                }
+            }
+            const int64_t t_seen = rpc_mesh_now_us();
+            t_get += t_seen - t0;
+            const bool star = star_ok(bytes);
+            const bool ok   = star ? star_exchange(bytes, s) : exchange_piece(0, bytes);
+            if (RPC_MESH_STATS) {
+                if (t_last_open) {
+                    const float g = float(t_seen - t_last_open);
+                    s_gpu[s & 1].push_back(g);
+                    if (g > max_gpu) { max_gpu = g; max_gpu_step = s; }
+                }
+                if (stamp) {
+                    const uint64_t a = ((volatile uint64_t *) stamps)[2*(s % STAMP_STEPS)];
+                    const uint64_t b = ((volatile uint64_t *) stamps)[2*(s % STAMP_STEPS) + 1];
+                    if (a && b > a) {
+                        const double us = double(b - a) / stamp_mhz;
+                        s_cmp[s & 1].push_back(float(us));
+                        if (step_exec_sum.size() < S) {
+                            step_exec_sum.resize(S, 0.0);
+                            step_exec_n.resize(S, 0);
+                        }
+                        step_exec_sum[s] += us;
+                        step_exec_n[s]++;
+                    }
+                }
+                const float x = float(rpc_mesh_now_us() - t_seen);
+                s_xch[s & 1].push_back(x);
+                if (x > max_xch) { max_xch = x; max_xch_step = s; max_xch_S = S; }
+            }
+            if (ok && !star) {
+                sum(bytes, s);
+            }
+            if (gate) {
+                gate_open(backend, gate); // always: the device must never be left waiting
+                t_last_open = rpc_mesh_now_us();
+            } else {
+                t_last_open = 0;
+            }
+            if (!ok) {
+                return false;
+            }
+            if (!gate) {
+                ggml_backend_tensor_set_async(backend, node, sum_buf(s), 0, bytes);
+                if (has_next && !launch(graphs[s + 1])) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    // completes an allreduce left pending by the last step (normally none: the last subgraph has no allreduce)
+    bool finish() {
+        if (!pending) {
+            return true;
+        }
+        ggml_tensor * node = pending;
+        const size_t bytes = ggml_nbytes(node);
+        pending = nullptr;
+        if (!recv_piece(0, bytes)) {
+            return false;
+        }
+        sum(bytes, pending_step);
+        ggml_backend_tensor_set_async(backend, node, sum_buf(pending_step), 0, bytes);
+        return true;
+    }
+
+    void end_sequence(int64_t t_start, const char * who) {
+        const int64_t t_end = rpc_mesh_now_us();
+        t_seq += t_end - t_start;
+        if (t_last_end) {
+            t_gap += t_start - t_last_end; // idle between sequences: the coordinator's per-token work
+        }
+        t_last_end = t_end;
+        if (RPC_MESH_STATS && ++n_seq % RPC_MESH_STATS == 0 && n_ar) {
+            std::string waits;
+            for (size_t k = 0; k < links.size() && k < t_wait.size(); k++) {
+                waits += " rank" + std::to_string(links[k].rank) + "=" + std::to_string(t_wait[k]/(int64_t) n_ar);
+            }
+            // straight to stderr: tools like llama-bench silence the ggml log
+            fprintf(stderr, "[RPC mesh] %s rank %u: %" PRIu64 " seq, %.1f ar/seq, %.0f%% gated | per ar: get+sync %.1f us, "
+                          "exchange %.1f us (send %.1f, recv wait us:%s), sum+upload %.1f us | launch %.1f us/graph | "
+                          "per seq %.2f ms, gap %.2f ms\n",
+                          who, rank, RPC_MESH_STATS, double(n_ar)/RPC_MESH_STATS, 100.0*double(n_gated)/n_ar,
+                          double(t_get)/n_ar, double(t_xchg)/n_ar, double(t_send)/n_ar,
+                          waits.c_str(), double(t_sum)/n_ar, n_launch ? double(t_launch)/n_launch : 0.0,
+                          double(t_seq)/RPC_MESH_STATS/1000.0, double(t_gap)/RPC_MESH_STATS/1000.0);
+            auto pct = [](std::vector<float> & v, double q) -> double {
+                if (v.empty()) return 0.0;
+                const size_t k = std::min(v.size() - 1, size_t(q * (v.size() - 1) + 0.5));
+                std::nth_element(v.begin(), v.begin() + k, v.end());
+                return v[k];
+            };
+            fprintf(stderr, "[RPC mesh] %s rank %u: slowest exchange %.0f us at step %zu/%zu, slowest gpu phase %.0f us at step %zu\n",
+                    who, rank, max_xch, max_xch_step, max_xch_S, max_gpu, max_gpu_step);
+            if (!step_exec_sum.empty()) {
+                std::vector<std::pair<double, size_t>> v;
+                for (size_t i = 0; i < step_exec_sum.size(); i++) {
+                    if (step_exec_n[i]) {
+                        v.push_back({ step_exec_sum[i]/step_exec_n[i], i });
+                    }
+                }
+                std::sort(v.begin(), v.end(), [](auto & x, auto & y) { return x.first > y.first; });
+                std::string top;
+                for (size_t i = 0; i < v.size() && i < 12; i++) {
+                    top += " " + std::to_string(v[i].second) + ":" + std::to_string((int) v[i].first);
+                }
+                fprintf(stderr, "[RPC mesh] %s rank %u: slowest steps (index:mean graph exec us):%s\n", who, rank, top.c_str());
+                std::fill(step_exec_sum.begin(), step_exec_sum.end(), 0.0);
+                std::fill(step_exec_n.begin(), step_exec_n.end(), 0);
+            }
+            max_xch = max_gpu = 0;
+            for (int par = 0; par < 2; par++) {
+                if (!s_gpu[par].empty() || !s_xch[par].empty()) {
+                    fprintf(stderr, "[RPC mesh] %s rank %u: %s steps us p50/p90/p99 | gpu phase %.0f/%.0f/%.0f | graph exec %.0f/%.0f/%.0f | exchange %.0f/%.0f/%.0f\n",
+                            who, rank, par ? "odd " : "even", pct(s_gpu[par], 0.5), pct(s_gpu[par], 0.9), pct(s_gpu[par], 0.99),
+                            pct(s_cmp[par], 0.5), pct(s_cmp[par], 0.9), pct(s_cmp[par], 0.99),
+                            pct(s_xch[par], 0.5), pct(s_xch[par], 0.9), pct(s_xch[par], 0.99));
+                }
+                s_gpu[par].clear(); s_xch[par].clear(); s_cmp[par].clear();
+            }
+            fflush(stderr);
+            n_ar = n_gated = n_launch = 0;
+            t_get = t_send = t_xchg = t_sum = t_seq = t_launch = t_gap = 0;
+            std::fill(t_wait.begin(), t_wait.end(), 0);
+        }
+    }
+};
+
 void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device, size_t * free, size_t * total) {
     auto dispatcher = get_dispatcher(endpoint);
     if (dispatcher == nullptr) {
@@ -1423,6 +2559,58 @@ void ggml_backend_rpc_get_device_memory(const char * endpoint, uint32_t device, 
     *total = response.total_mem;
 }
 
+// Peer link handshake, mirroring HELLO: the dialing side offers its caps first, the listening
+// side answers with its own and then waits for the NetworkDirect connect.
+static constexpr uint64_t RPC_MESH_MAGIC = 0x324853454d435052ULL; // RPCMESH2 (private 128.4)
+
+static socket_ptr mesh_open_peer(const char * endpoint, bool listen, uint32_t rank, uint32_t peer_rank) {
+    std::string host;
+    int port;
+    if (!parse_endpoint(endpoint, host, port)) {
+        GGML_LOG_ERROR("[RPC mesh] bad peer endpoint '%s'\n", endpoint);
+        return nullptr;
+    }
+    socket_ptr sock;
+    if (listen) {
+        sock = socket_t::accept_one(host.c_str(), port, RPC_MESH_CONNECT_TIMEOUT_MS);
+    } else {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(RPC_MESH_CONNECT_TIMEOUT_MS);
+        while (!(sock = socket_t::connect(host.c_str(), port)) && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    if (!sock) {
+        GGML_LOG_ERROR("[RPC mesh] rank %u: no link to rank %u via %s\n", rank, peer_rank, endpoint);
+        return nullptr;
+    }
+    sock->use_socket_nd_addr();
+    uint64_t hdr[2] = { RPC_MESH_MAGIC, rank };
+    uint64_t peer_hdr[2] = {};
+    uint8_t local_caps[RPC_CONN_CAPS_SIZE];
+    uint8_t remote_caps[RPC_CONN_CAPS_SIZE];
+    if (listen) {
+        if (!sock->recv_data(peer_hdr, sizeof(peer_hdr)) || !sock->recv_data(remote_caps, sizeof(remote_caps))) {
+            return nullptr;
+        }
+        sock->get_caps(local_caps);
+        if (!sock->send_data(hdr, sizeof(hdr)) || !sock->send_data(local_caps, sizeof(local_caps))) {
+            return nullptr;
+        }
+    } else {
+        sock->get_caps(local_caps);
+        if (!sock->send_data(hdr, sizeof(hdr)) || !sock->send_data(local_caps, sizeof(local_caps)) ||
+            !sock->recv_data(peer_hdr, sizeof(peer_hdr)) || !sock->recv_data(remote_caps, sizeof(remote_caps))) {
+            return nullptr;
+        }
+    }
+    if (peer_hdr[0] != RPC_MESH_MAGIC || peer_hdr[1] != peer_rank) {
+        GGML_LOG_ERROR("[RPC mesh] rank %u: unexpected peer on %s (rank %" PRIu64 ")\n", rank, endpoint, peer_hdr[1]);
+        return nullptr;
+    }
+    sock->update_caps(remote_caps);
+    return sock;
+}
+
 // RPC server-side implementation
 
 class rpc_server {
@@ -1431,9 +2619,15 @@ public:
         : backends(std::move(all_backends)), cache_dir(cache_dir) {
         stored_graphs.resize(backends.size());
         comm_states.resize(backends.size());
+        transient_graphs.resize(backends.size());
+        const char * value = std::getenv("GGML_RPC_USE_COUNTS");
+        use_counts = !value || std::strcmp(value, "0") != 0;
+        GGML_LOG_INFO("RPC_USE_COUNTS enabled=%d protocol=%d.%d.%d\n", int(use_counts),
+            RPC_PROTO_MAJOR_VERSION, RPC_PROTO_MINOR_VERSION, RPC_PROTO_PATCH_VERSION);
     }
     ~rpc_server();
 
+    void before_command(uint8_t cmd);
     void hello(rpc_msg_hello_rsp & response);
     bool alloc_buffer(const rpc_msg_alloc_buffer_req & request, rpc_msg_alloc_buffer_rsp & response);
     bool get_alignment(const rpc_msg_get_alignment_req & request, rpc_msg_get_alignment_rsp & response);
@@ -1445,8 +2639,8 @@ public:
     bool set_tensor(socket_ptr sock, uint64_t input_size);
     bool set_tensor_2d(const std::vector<uint8_t> & input);
     bool set_tensor_hash(const rpc_msg_set_tensor_hash_req & request, rpc_msg_set_tensor_hash_rsp & response);
-    bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response);
     bool get_tensor_2d(const rpc_msg_get_tensor_2d_req & request, std::vector<uint8_t> & response);
+    bool get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response, void * & data);
     bool copy_tensor(const rpc_msg_copy_tensor_req & request, rpc_msg_copy_tensor_rsp & response);
     bool graph_compute(const std::vector<uint8_t> & input);
     bool graph_recompute(const rpc_msg_graph_recompute_req & request);
@@ -1456,10 +2650,14 @@ public:
     bool init_tensor(const rpc_msg_init_tensor_req & request);
     bool get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_msg_get_alloc_size_rsp & response);
     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
+    bool mesh_init(const rpc_msg_mesh_init_req & request, rpc_msg_mesh_init_rsp & response);
+    bool graph_compute_seq(const std::vector<uint8_t> & input, rpc_msg_graph_compute_seq_rsp & response);
+    void set_client(socket_ptr sock) { client = std::move(sock); }
 
     struct stored_graph {
         std::vector<uint8_t>   buffer;
-        ggml_cgraph          * graph;
+        ggml_cgraph          * graph = nullptr;
+        ggml_context_ptr       ctx;
     };
 
 private:
@@ -1467,13 +2665,19 @@ private:
     void comm_free_device(uint32_t dev_id);
     static bool comm_allreduce_pairwise(void * comm_ctx_v, ggml_tensor ** tensors);
     static bool comm_bootstrap_exchange(void * user_data, const void * send_buf, void * recv_buf, size_t size);
+    void finish_pending();
+    ggml_status compute_graph(uint32_t device, ggml_cgraph * graph);
     bool get_cached_file(uint64_t hash, std::vector<uint8_t> & data);
     ggml_tensor * deserialize_tensor(struct ggml_context * ctx, const rpc_tensor * tensor);
     ggml_tensor * create_node(uint64_t id,
                               struct ggml_context * ctx,
                               const std::unordered_map<uint64_t, const rpc_tensor*> & tensor_ptrs,
                               std::unordered_map<uint64_t, struct ggml_tensor*> & tensor_map);
+    ggml_cgraph * seq_store_graph(uint32_t device, uint64_t uid, const uint8_t * data, size_t size);
 
+    socket_ptr client;
+    std::unique_ptr<rpc_mesh_rank> mesh;
+    std::vector<std::unique_ptr<std::unordered_map<uint64_t, stored_graph>>> seq_retired; // evicted mid-sequence
 
     // Per-device state for one communicator.
     struct comm_state {
@@ -1500,18 +2704,64 @@ private:
     std::vector<ggml_backend_t> backends;
     const char * cache_dir;
     std::unordered_set<ggml_backend_buffer_t> buffers;
-    // computed graphs cached per backend, keyed by uid
-    std::vector<std::unordered_map<uint64_t, stored_graph>> stored_graphs;
     std::vector<comm_state> comm_states;
     // SET_TENSOR data is received in chunks through this buffer
     std::vector<uint8_t> set_tensor_buf;
+    std::vector<rpc_graph_cache<stored_graph>> stored_graphs;
+    std::vector<stored_graph> transient_graphs;
+    // One pending graph per connection. Drain before cache eviction, mutation or teardown.
+    ggml_backend_t pending_backend = nullptr;
+    ggml_tensor * pending_result = nullptr;
+    uint64_t deferred_graphs = 0;
+    uint64_t fused_reads = 0;
+    uint64_t fallback_drains = 0;
+    bool use_counts = true;
 };
+
+void rpc_server::finish_pending() {
+    if (pending_backend) {
+        ggml_backend_synchronize(pending_backend);
+        pending_backend = nullptr;
+        pending_result = nullptr;
+    }
+}
+
+void rpc_server::before_command(uint8_t cmd) {
+    if (pending_backend && cmd != RPC_CMD_GET_TENSOR) {
+        ++fallback_drains;
+        finish_pending();
+    }
+}
+
+ggml_status rpc_server::compute_graph(uint32_t device, ggml_cgraph * graph) {
+    GGML_ASSERT(!pending_backend);
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_RPC_GRAPH_GET_FUSE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    ggml_tensor * last = graph->n_nodes > 0 ? graph->nodes[graph->n_nodes - 1] : nullptr;
+    const bool eligible = enabled && last && last->buffer && last->type == GGML_TYPE_F32 &&
+        (last->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_is_contiguous(last) &&
+        ggml_nbytes(last) > 0 && ggml_nbytes(last) <= 4*1024*1024 &&
+        std::strncmp(ggml_backend_name(backends[device]), "Vulkan", 6) == 0;
+    if (!eligible) {
+        return ggml_backend_graph_compute_async(backends[device], graph);
+    }
+    const ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+    if (status == GGML_STATUS_SUCCESS) {
+        pending_backend = backends[device];
+        pending_result = last;
+        ++deferred_graphs;
+    }
+    return status;
+}
 
 void rpc_server::hello(rpc_msg_hello_rsp & response) {
     response.major = RPC_PROTO_MAJOR_VERSION;
     response.minor = RPC_PROTO_MINOR_VERSION;
     response.patch = RPC_PROTO_PATCH_VERSION;
     response.flags = cache_dir ? RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH : 0;
+    response.graph_cache_tag = RPC_GRAPH_CACHE_TAG;
     LOG_DBG("[%s] version: %d.%d.%d\n", __func__, response.major, response.minor, response.patch);
 }
 
@@ -1617,18 +2867,15 @@ bool rpc_server::buffer_get_base(const rpc_msg_buffer_get_base_req & request, rp
 bool rpc_server::free_buffer(const rpc_msg_free_buffer_req & request) {
     sync_all_backends();
     LOG_DBG2("[%s] remote_ptr: 0x%" PRIx64 "\n", __func__, request.remote_ptr);
+    GGML_ASSERT(!pending_backend);
     ggml_backend_buffer_t buffer = reinterpret_cast<ggml_backend_buffer_t>(request.remote_ptr);
     if (buffers.find(buffer) == buffers.end()) {
         LOG_ERROR("[%s] buffer not found\n", __func__);
         return false;
     }
-    // Discard all cached graphs to avoid use-after-free in graph_recompute,
-    // since their nodes may hold pointers to the buffer being freed. The client
-    // will have to re-serialize its graphs from now on.
-    for (auto & sgs : stored_graphs) {
-        for (auto & sg : sgs) {
-            sg.second.graph = nullptr;
-        }
+    // Cached tensor metadata can refer to any buffer on this connection.
+    for (auto & graph : stored_graphs) {
+        graph.clear();
     }
     ggml_backend_buffer_free(buffer);
     buffers.erase(buffer);
@@ -1894,6 +3141,7 @@ bool rpc_server::set_tensor_2d(const std::vector<uint8_t> & input) {
 }
 
 bool rpc_server::get_cached_file(uint64_t hash, std::vector<uint8_t> & data) {
+    data.clear();
     if (!cache_dir) {
         return false;
     }
@@ -1906,10 +3154,17 @@ bool rpc_server::get_cached_file(uint64_t hash, std::vector<uint8_t> & data) {
     }
     std::ifstream ifs(cache_file, std::ios::binary);
     ifs.seekg(0, std::ios::end);
-    size_t size = ifs.tellg();
+    const auto end = ifs.tellg();
+    if (!ifs || end <= 0) {
+        return false;
+    }
+    const size_t size = static_cast<size_t>(end);
     ifs.seekg(0, std::ios::beg);
     data.resize(size);
-    ifs.read((char *)data.data(), size);
+    if (!ifs.read((char *)data.data(), size)) {
+        data.clear();
+        return false;
+    }
     return true;
 }
 
@@ -1997,8 +3252,7 @@ bool rpc_server::init_tensor(const rpc_msg_init_tensor_req & request) {
     return true;
 }
 
-bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response) {
-    sync_all_backends();
+bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<uint8_t> & response, void * & data) {
     struct ggml_init_params params {
         /*.mem_size   =*/ ggml_tensor_overhead(),
         /*.mem_buffer =*/ NULL,
@@ -2030,8 +3284,28 @@ bool rpc_server::get_tensor(const rpc_msg_get_tensor_req & request, std::vector<
         }
     }
 
+    const bool fuse = pending_backend && request.offset == 0 &&
+        tensor->buffer == pending_result->buffer && tensor->data == pending_result->data &&
+        tensor->type == pending_result->type && ggml_are_same_layout(tensor, pending_result) &&
+        request.size == ggml_nbytes(pending_result);
     response.resize(request.size, 0);
-    ggml_backend_tensor_get(tensor, response.data(), request.offset, request.size);
+    data = response.data();
+    if (fuse) {
+        ggml_backend_tensor_get_async(pending_backend, pending_result, data, 0, request.size);
+        finish_pending();
+        ++fused_reads;
+        if (fused_reads == 1 || fused_reads % 4096 == 0) {
+            GGML_LOG_INFO("RPC_GRAPH_GET_FUSE reads=%" PRIu64 " deferred=%" PRIu64 " drains=%" PRIu64 " bytes=%" PRIu64 "\n",
+                fused_reads, deferred_graphs, fallback_drains, request.size);
+        }
+    } else {
+        if (pending_backend) {
+            ++fallback_drains;
+            finish_pending();
+        }
+        sync_all_backends();
+        ggml_backend_tensor_get(tensor, data, request.offset, request.size);
+    }
     return true;
 }
 
@@ -2182,9 +3456,11 @@ ggml_tensor * rpc_server::create_node(uint64_t id,
 }
 
 bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
+    GGML_ASSERT(!pending_backend); // Includes eviction and transient arena reuse below.
     // serialization format:
-    // | device (4 bytes) | uid (8 bytes) | n_nodes (4 bytes) | nodes (n_nodes * sizeof(uint64_t) | n_tensors (4 bytes) | tensors (n_tensors * sizeof(rpc_tensor)) |
-    if (input.size() < 2*sizeof(uint32_t) + sizeof(uint64_t)) {
+    // | device (4) | uid (8) | n_nodes (4) | nodes (8 each) | n_tensors (4) | tensors |
+    constexpr size_t header_bytes = 3*sizeof(uint32_t) + sizeof(uint64_t);
+    if (input.size() < header_bytes) {
         return false;
     }
     const uint8_t * src = input.data();
@@ -2200,7 +3476,7 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     uint32_t n_nodes;
     memcpy(&n_nodes, src, sizeof(n_nodes));
     src += sizeof(n_nodes);
-    if (input.size() < 2*sizeof(uint32_t) + sizeof(uint64_t) + n_nodes*sizeof(uint64_t) + sizeof(uint32_t)) {
+    if (n_nodes == 0 || n_nodes > INT32_MAX || n_nodes > (input.size() - header_bytes)/sizeof(uint64_t)) {
         return false;
     }
     const uint64_t * nodes = (const uint64_t *)src;
@@ -2208,28 +3484,35 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     uint32_t n_tensors;
     memcpy(&n_tensors, src, sizeof(n_tensors));
     src += sizeof(n_tensors);
-    if (input.size() < 2*sizeof(uint32_t) + sizeof(uint64_t) + n_nodes*sizeof(uint64_t) + sizeof(uint32_t) + n_tensors*sizeof(rpc_tensor)) {
+    if (n_tensors != (input.size() - size_t(src - input.data()))/sizeof(rpc_tensor) ||
+        (input.size() - size_t(src - input.data())) % sizeof(rpc_tensor) != 0) {
         return false;
     }
     const rpc_tensor * tensors = (const rpc_tensor *)src;
     LOG_DBG("[%s] device: %u, uid: %" PRIu64 ", n_nodes: %u, n_tensors: %u\n", __func__, device, uid, n_nodes, n_tensors);
 
-    // graphs with uid == 0 are not cached, see GRAPH_CACHE_MAX for the eviction policy
-    if (uid != 0 && stored_graphs[device].size() >= GRAPH_CACHE_MAX) {
-        LOG_DBG("[%s] clearing graph cache for device %u (%zu entries)\n",
-                __func__, device, stored_graphs[device].size());
-        stored_graphs[device].clear();
+    size_t buf_size = 0;
+    if (!graph_cache_size(n_nodes, n_tensors, buf_size)) {
+        return false;
     }
-    stored_graph sg_tmp;
-    stored_graph & sg = uid != 0 ? stored_graphs[device][uid] : sg_tmp;
-
-    size_t buf_size = ggml_tensor_overhead()*(n_nodes + n_tensors) + ggml_graph_overhead_custom(n_nodes, false);
-    if (sg.buffer.size() < buf_size) {
-        sg.buffer.resize(buf_size);
+    auto & cache = stored_graphs[device];
+    if (uid != 0 && cache.find(uid) != nullptr) {
+        GGML_LOG_ERROR("RPC duplicate cached graph UID: %" PRIu64 "\n", uid);
+        return false;
+    }
+    const bool replayable = cache.cacheable(uid, buf_size);
+    if (!replayable || cache.admission_clears(buf_size)) {
+        sync_all_backends();
+    }
+    stored_graph & stored = replayable ? cache.insert(uid, buf_size) : transient_graphs[device];
+    stored.ctx.reset();
+    std::vector<uint8_t> & mem = stored.buffer;
+    if (mem.size() < buf_size) {
+        mem.resize(buf_size);
     }
     struct ggml_init_params params = {
         /*.mem_size   =*/ buf_size,
-        /*.mem_buffer =*/ sg.buffer.data(),
+        /*.mem_buffer =*/ mem.data(),
         /*.no_alloc   =*/ true,
     };
     ggml_context_ptr ctx_ptr { ggml_init(params) };
@@ -2240,58 +3523,68 @@ bool rpc_server::graph_compute(const std::vector<uint8_t> & input) {
     std::unordered_map<uint64_t, const rpc_tensor*> tensor_ptrs;
     tensor_ptrs.reserve(n_tensors);
     for (uint32_t i = 0; i < n_tensors; i++) {
-        tensor_ptrs.emplace(tensors[i].id, &tensors[i]);
+        if (tensors[i].id == 0 || tensors[i].use_count < 0 ||
+            !tensor_ptrs.emplace(tensors[i].id, &tensors[i]).second) {
+            GGML_LOG_ERROR("RPC invalid tensor identity/use count\n");
+            return false;
+        }
     }
     std::unordered_map<uint64_t, ggml_tensor*> tensor_map;
     tensor_map.reserve(n_nodes);
     // the compute itself is asynchronous, so building the graph is the only server-side cost
     // observable here - the round trip is timed on the client
     const auto t_deserialize = std::chrono::steady_clock::now();
+    std::unordered_set<uint64_t> node_ids;
     for (uint32_t i = 0; i < n_nodes; i++) {
-        int64_t id;
+        uint64_t id;
         memcpy(&id, &nodes[i], sizeof(id));
+        if (id == 0 || !node_ids.insert(id).second || tensor_ptrs.find(id) == tensor_ptrs.end()) {
+            GGML_LOG_ERROR("RPC invalid graph node identity\n");
+            return false;
+        }
         graph->nodes[i] = create_node(id, ctx, tensor_ptrs, tensor_map);
         // Check if create_node failed for a *non-zero* ID.
         // If id was 0, create_node returning nullptr is expected.
         // If id was non-zero and create_node returned nullptr, it indicates a deserialization error.
-        if (graph->nodes[i] == nullptr && id != 0) {
-            LOG_ERROR("[%s] failed to create graph node %d (id=%" PRId64 ")\n", __func__, i, id);
+        if (graph->nodes[i] == nullptr) {
+            GGML_LOG_ERROR("[%s] failed to create graph node %d (id=%" PRId64 ")\n", __func__, i, id);
             return false;
         }
-        if (graph->nodes[i] != nullptr) {
-            LOG_DBG3("[%s] node %u: id=%" PRId64 ", %s\n", __func__, i, id, rpc_log_format_tensor(graph->nodes[i]).c_str());
-            const size_t hash_pos = ggml_hash_insert(&graph->visited_hash_set, graph->nodes[i]);
-            graph->use_counts[hash_pos] = tensor_ptrs.at(id)->use_count;
+        if (use_counts) {
+            const size_t pos = ggml_hash_insert(&graph->visited_hash_set, graph->nodes[i]);
+            graph->use_counts[pos] = tensor_ptrs.at(id)->use_count;
         }
     }
-    const std::chrono::duration<double, std::milli> deserialize_ms = std::chrono::steady_clock::now() - t_deserialize;
-
-    ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+    ggml_status status = compute_graph(device, graph);
     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
-    sg.graph = graph;
-    LOG_DBG3("[%s] device: %u, graph build: %.3f ms\n", __func__, device, deserialize_ms.count());
+    stored.graph = graph;
+    stored.ctx = std::move(ctx_ptr);
+    const std::chrono::duration<double, std::milli> deserialize_ms = std::chrono::steady_clock::now() - t_deserialize;
+    LOG_DBG3("[%s] device: %u, graph build and compute: %.3f ms\n", __func__, device, deserialize_ms.count());
     return true;
 }
 
 bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
+    GGML_ASSERT(!pending_backend);
     uint32_t device = request.device;
     if (device >= backends.size()) {
         return false;
     }
-    auto it = stored_graphs[device].find(request.uid);
-    if (it == stored_graphs[device].end() || it->second.graph == nullptr) {
-        LOG_ERROR("[%s] device: %u, graph with uid %" PRIu64 " not found\n", __func__, device, request.uid);
+    stored_graph * stored = stored_graphs[device].find(request.uid);
+    if (request.uid == 0 || stored == nullptr || stored->graph == nullptr) {
+        GGML_LOG_ERROR("RPC unknown graph UID: %" PRIu64 "\n", request.uid);
         return false;
     }
-    ggml_cgraph * graph = it->second.graph;
-    LOG_DBG("[%s] device: %u, uid: %" PRIu64 "\n", __func__, device, request.uid);
-    ggml_status status = ggml_backend_graph_compute_async(backends[device], graph);
+    ggml_cgraph * graph = stored->graph;
+    LOG_DBG("[%s] device: %u\n", __func__, device);
+    ggml_status status = compute_graph(device, graph);
     GGML_ASSERT(status == GGML_STATUS_SUCCESS && "Unsuccessful graph computations are not supported with RPC");
     return true;
 }
 
 // graph compute is asynchronous; commands that read or write buffer data synchronize first
 void rpc_server::sync_all_backends() {
+    finish_pending();
     for (ggml_backend_t backend : backends) {
         ggml_backend_synchronize(backend);
     }
@@ -2643,6 +3936,224 @@ bool rpc_server::get_device_memory(const rpc_msg_get_device_memory_req & request
     return true;
 }
 
+bool rpc_server::mesh_init(const rpc_msg_mesh_init_req & request, rpc_msg_mesh_init_rsp & response) {
+    response = {};
+    if (request.device >= backends.size() || request.nranks < 2 || request.nranks > 3 ||
+        request.rank >= request.nranks || request.peer_listen > 1 ||
+        (request.coord_rank != RPC_MESH_NO_RANK &&
+         (request.coord_rank >= request.nranks || request.coord_rank == request.rank)) ||
+        (request.peer_rank != RPC_MESH_NO_RANK &&
+         (request.peer_rank >= request.nranks || request.peer_rank == request.rank ||
+          request.peer_rank == request.coord_rank)) ||
+        (request.coord_rank == RPC_MESH_NO_RANK && request.peer_rank == RPC_MESH_NO_RANK)) {
+        return false;
+    }
+    mesh.reset(); // a new communicator replaces the previous one, including its peer link
+    auto m = std::make_unique<rpc_mesh_rank>(backends[request.device], request.rank, request.nranks);
+    if (request.coord_rank != RPC_MESH_NO_RANK) {
+        client->set_async_send(RPC_MESH_ASYNC_SEND);
+        m->links.push_back({ request.coord_rank, client });
+        response.coord_nd = client->nd_active();
+    }
+    if (request.peer_rank != RPC_MESH_NO_RANK) {
+        char endpoint[sizeof(request.peer_endpoint) + 1] = {};
+        memcpy(endpoint, request.peer_endpoint, sizeof(request.peer_endpoint));
+        socket_ptr peer = mesh_open_peer(endpoint, request.peer_listen != 0, request.rank, request.peer_rank);
+        if (!peer) {
+            return true; // ok = 0: the coordinator falls back to its own reduction
+        }
+        peer->set_async_send(RPC_MESH_ASYNC_SEND);
+        m->links.push_back({ request.peer_rank, peer });
+        response.peer_nd = peer->nd_active();
+    }
+    GGML_LOG_INFO("[RPC mesh] rank %u/%u on %s: coordinator link %s, peer link %s\n", request.rank, request.nranks,
+                  ggml_backend_name(backends[request.device]),
+                  request.coord_rank == RPC_MESH_NO_RANK ? "none" : (response.coord_nd ? "ND" : "TCP"),
+                  request.peer_rank  == RPC_MESH_NO_RANK ? "none" : (response.peer_nd  ? "ND" : "TCP"));
+    if (RPC_MESH_PRIORITY) {
+        rpc_raise_thread_priority();
+    }
+    mesh = std::move(m);
+    response.ok = 1;
+    return true;
+}
+
+// Builds a graph shipped inside GRAPH_COMPUTE_SEQ into the replay cache. The coordinator only
+// ships cacheable graphs here and mirrors the same admission sequence, so a later reference by
+// uid always finds it.
+ggml_cgraph * rpc_server::seq_store_graph(uint32_t device, uint64_t uid, const uint8_t * data, size_t size) {
+    constexpr size_t header_bytes = 3*sizeof(uint32_t) + sizeof(uint64_t);
+    if (size < header_bytes) {
+        return nullptr;
+    }
+    const uint8_t * src = data;
+    uint32_t graph_device;
+    memcpy(&graph_device, src, sizeof(graph_device));
+    src += sizeof(graph_device);
+    uint64_t graph_uid;
+    memcpy(&graph_uid, src, sizeof(graph_uid));
+    src += sizeof(graph_uid);
+    uint32_t n_nodes;
+    memcpy(&n_nodes, src, sizeof(n_nodes));
+    src += sizeof(n_nodes);
+    if (graph_device != device || graph_uid != uid || n_nodes == 0 || n_nodes > INT32_MAX ||
+        n_nodes > (size - header_bytes)/sizeof(uint64_t)) {
+        return nullptr;
+    }
+    const uint64_t * nodes = (const uint64_t *)src;
+    src += n_nodes*sizeof(uint64_t);
+    uint32_t n_tensors;
+    memcpy(&n_tensors, src, sizeof(n_tensors));
+    src += sizeof(n_tensors);
+    const size_t rest = size - size_t(src - data);
+    if (rest % sizeof(rpc_tensor) != 0 || n_tensors != rest/sizeof(rpc_tensor)) {
+        return nullptr;
+    }
+    const rpc_tensor * tensors = (const rpc_tensor *)src;
+    size_t buf_size = 0;
+    auto & cache = stored_graphs[device];
+    if (!graph_cache_size(n_nodes, n_tensors, buf_size) || !cache.cacheable(uid, buf_size) || cache.find(uid) != nullptr) {
+        GGML_LOG_ERROR("[%s] graph uid %" PRIu64 " is not admissible\n", __func__, uid);
+        return nullptr;
+    }
+    if (cache.admission_clears(buf_size)) {
+        // admission clears the cache, but earlier graphs of this sequence are still to run (or
+        // running): keep them alive until the sequence ends
+        seq_retired.push_back(std::make_unique<std::unordered_map<uint64_t, stored_graph>>(cache.take_all()));
+    }
+    stored_graph & stored = cache.insert(uid, buf_size);
+    stored.buffer.resize(buf_size);
+    struct ggml_init_params params = {
+        /*.mem_size   =*/ buf_size,
+        /*.mem_buffer =*/ stored.buffer.data(),
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx_ptr { ggml_init(params) };
+    GGML_ASSERT(ctx_ptr != nullptr);
+    ggml_context * ctx = ctx_ptr.get();
+    struct ggml_cgraph * graph = ggml_new_graph_custom(ctx, n_nodes, false);
+    graph->n_nodes = n_nodes;
+    std::unordered_map<uint64_t, const rpc_tensor*> tensor_ptrs;
+    tensor_ptrs.reserve(n_tensors);
+    for (uint32_t i = 0; i < n_tensors; i++) {
+        if (tensors[i].id == 0 || tensors[i].use_count < 0 ||
+            !tensor_ptrs.emplace(tensors[i].id, &tensors[i]).second) {
+            LOG_ERROR("RPC invalid sequence tensor identity/use count\n");
+            return nullptr;
+        }
+    }
+    std::unordered_map<uint64_t, ggml_tensor*> tensor_map;
+    tensor_map.reserve(n_nodes);
+    std::unordered_set<uint64_t> node_ids;
+    for (uint32_t i = 0; i < n_nodes; i++) {
+        uint64_t id;
+        memcpy(&id, &nodes[i], sizeof(id));
+        if (id == 0 || !node_ids.insert(id).second || tensor_ptrs.find(id) == tensor_ptrs.end()) {
+            LOG_ERROR("RPC invalid sequence graph node identity\n");
+            return nullptr;
+        }
+        graph->nodes[i] = create_node(id, ctx, tensor_ptrs, tensor_map);
+        if (graph->nodes[i] == nullptr) {
+            GGML_LOG_ERROR("[%s] failed to create graph node %u (id=%" PRIu64 ")\n", __func__, i, id);
+            return nullptr;
+        }
+        if (use_counts) {
+            rpc_graph_set_use_count(graph, i, tensor_ptrs, id);
+        }
+    }
+    stored.graph = graph;
+    stored.ctx = std::move(ctx_ptr);
+    return graph;
+}
+
+// | device (4) | n_steps (4) | steps |, each step | uid (8) | has_graph (1) | [size (8) | graph] | has_ar (1) |
+// Runs the whole sequence locally, reducing with the other ranks after every step that has an
+// allreduce, then synchronizes once and acknowledges.
+bool rpc_server::graph_compute_seq(const std::vector<uint8_t> & input, rpc_msg_graph_compute_seq_rsp & response) {
+    GGML_ASSERT(!pending_backend);
+    response.ok = 0;
+    const int64_t t_start = rpc_mesh_now_us();
+    const uint8_t * p   = input.data();
+    const uint8_t * end = p + input.size();
+    if (size_t(end - p) < 2*sizeof(uint32_t)) {
+        return false;
+    }
+    uint32_t device;
+    memcpy(&device, p, sizeof(device));
+    p += sizeof(device);
+    uint32_t n_steps;
+    memcpy(&n_steps, p, sizeof(n_steps));
+    p += sizeof(n_steps);
+    if (device >= backends.size() || !mesh || mesh->backend != backends[device] ||
+        n_steps == 0 || n_steps > size_t(end - p)/(sizeof(uint64_t) + 2)) {
+        GGML_LOG_ERROR("[%s] no mesh communicator for device %u\n", __func__, device);
+        return false;
+    }
+    ggml_backend_t backend = backends[device];
+    // resolve every step first, so the next subgraph can be recorded while one is in flight
+    std::vector<ggml_cgraph *> graphs;
+    std::vector<uint8_t> has_ars, seen;
+    graphs.reserve(n_steps);
+    has_ars.reserve(n_steps);
+    seen.reserve(n_steps);
+    for (uint32_t step = 0; step < n_steps; step++) {
+        if (size_t(end - p) < sizeof(uint64_t) + 1) {
+            return false;
+        }
+        uint64_t uid;
+        memcpy(&uid, p, sizeof(uid));
+        p += sizeof(uid);
+        const uint8_t has_graph = *p++;
+        if (has_graph > 1 || uid == 0) {
+            return false;
+        }
+        ggml_cgraph * graph = nullptr;
+        if (has_graph) {
+            uint64_t size;
+            if (size_t(end - p) < sizeof(size)) {
+                return false;
+            }
+            memcpy(&size, p, sizeof(size));
+            p += sizeof(size);
+            if (size > size_t(end - p)) {
+                return false;
+            }
+            graph = seq_store_graph(device, uid, p, size);
+            p += size;
+        } else {
+            stored_graph * stored = stored_graphs[device].find(uid);
+            graph = stored ? stored->graph : nullptr;
+        }
+        if (graph == nullptr) {
+            GGML_LOG_ERROR("[%s] step %u: graph uid %" PRIu64 " unavailable\n", __func__, step, uid);
+            return false;
+        }
+        if (p == end) {
+            return false;
+        }
+        const uint8_t has_ar = *p++;
+        if (has_ar != uint8_t(step + 1 < n_steps)) {
+            return false;
+        }
+        graphs.push_back(graph);
+        has_ars.push_back(has_ar);
+        // a cached graph has run on this backend before, so recording it again cannot grow buffers
+        seen.push_back(!has_graph);
+    }
+    if (p != end) {
+        return false;
+    }
+    const bool ok = mesh->run(graphs, has_ars, seen);
+    ggml_backend_synchronize(backend);
+    seq_retired.clear();
+    if (!ok) {
+        return false;
+    }
+    mesh->end_sequence(t_start, "worker");
+    response.ok = 1;
+    return true;
+}
+
 rpc_server::~rpc_server() {
     // Wait for outstanding work. Destroying a communicator while its kernels are still running
     // is unsafe.
@@ -2652,6 +4163,13 @@ rpc_server::~rpc_server() {
     for (uint32_t dev_id = 0; dev_id < comm_states.size(); dev_id++) {
         comm_free_device(dev_id);
     }
+    finish_pending(); // Cached and transient metadata must outlive GPU completion.
+    if (deferred_graphs) {
+        GGML_LOG_INFO("RPC_GRAPH_GET_FUSE_FINAL reads=%" PRIu64 " deferred=%" PRIu64 " drains=%" PRIu64 "\n",
+            fused_reads, deferred_graphs, fallback_drains);
+    }
+    stored_graphs.clear();
+    transient_graphs.clear();
     for (auto buffer : buffers) {
         ggml_backend_buffer_free(buffer);
     }
@@ -2660,6 +4178,7 @@ rpc_server::~rpc_server() {
 static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const char * cache_dir,
                              socket_ptr sock) {
     rpc_server server(backends, cache_dir);
+    server.set_client(sock);
     uint8_t cmd;
     if (!sock->recv_data(&cmd, 1)) {
         return;
@@ -2685,6 +4204,11 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
     if (!sock->recv_data(&req, sizeof(req))) {
         return;
     }
+    if (req.graph_cache_tag != RPC_GRAPH_CACHE_TAG || req.tensor_overhead != ggml_tensor_overhead() ||
+        req.graph_overhead != ggml_graph_overhead_custom(1, false)) {
+        GGML_LOG_ERROR("RPC ND graph-cache protocol/layout mismatch\n");
+        return;
+    }
 
     rpc_msg_hello_rsp rsp = {};
     server.hello(rsp);
@@ -2707,6 +4231,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
             break;
         }
         LOG_DBG2("[%s] %s\n", __func__, rpc_cmd_name((enum rpc_cmd)cmd));
+        server.before_command(cmd);
         switch (cmd) {
             case RPC_CMD_HELLO: {
                 // HELLO command is handled above
@@ -2887,10 +4412,11 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     return;
                 }
                 std::vector<uint8_t> response;
-                if (!server.get_tensor(request, response)) {
+                void * data = nullptr;
+                if (!server.get_tensor(request, response, data)) {
                     return;
                 }
-                if (!send_msg(sock, response.data(), response.size())) {
+                if (!send_msg(sock, data, request.size)) {
                     return;
                 }
                 break;
@@ -2943,6 +4469,20 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                 }
                 break;
             }
+            case RPC_CMD_MESH_INIT: {
+                rpc_msg_mesh_init_req request;
+                if (!recv_msg(sock, &request, sizeof(request))) {
+                    return;
+                }
+                rpc_msg_mesh_init_rsp response;
+                if (!server.mesh_init(request, response)) {
+                    return;
+                }
+                if (!send_msg(sock, &response, sizeof(response))) {
+                    return;
+                }
+                break;
+            }
             case RPC_CMD_COMM_ALLREDUCE: {
                 rpc_msg_comm_allreduce_req request;
                 if (!recv_msg(sock, &request, sizeof(request))) {
@@ -2959,6 +4499,20 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
                     return;
                 }
                 if (!server.comm_free(request)) {
+                    return;
+                }
+                break;
+            }
+            case RPC_CMD_GRAPH_COMPUTE_SEQ: {
+                std::vector<uint8_t> input;
+                if (!recv_msg(sock, input)) {
+                    return;
+                }
+                rpc_msg_graph_compute_seq_rsp response;
+                if (!server.graph_compute_seq(input, response)) {
+                    return;
+                }
+                if (!send_msg(sock, &response, sizeof(response))) {
                     return;
                 }
                 break;
@@ -3028,6 +4582,8 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
 
 #ifdef GGML_RPC_RDMA
     LOG_INFO("  transport      : TCP (RDMA auto-negotiate enabled)\n");
+#elif defined(GGML_RPC_ND)
+    LOG_INFO("  transport      : TCP (NetworkDirect auto-negotiate enabled)\n");
 #else
     LOG_INFO("  transport      : TCP\n");
 #endif // GGML_RPC_RDMA
@@ -3040,6 +4596,8 @@ void ggml_backend_rpc_start_server(const char * endpoint, const char * cache_dir
         LOG_ERROR("Failed to create server socket\n");
         return;
     }
+    printf("RPC server listening\n");
+    fflush(stdout);
     while (true) {
         auto client_socket = server_socket->accept();
         if (client_socket == nullptr) {
@@ -3330,6 +4888,317 @@ static bool ggml_backend_rpc_comm_allreduce_tensor(void * comm_ctx_v, ggml_tenso
     return true;
 }
 
+// Coordinator side of the mesh. Ranks are the meta backend's simple backends: RPC ranks run on
+// their servers, and at most one local (non-RPC) rank runs in this process on the calling
+// thread, exchanging with the servers over their RPC connections. Two RPC ranks additionally
+// need a dedicated worker link, whose listening endpoint (on the first worker's address facing
+// the second) is given by GGML_RPC_MESH_PEER=ip:port.
+struct rpc_mesh_comm {
+    size_t n = 0;
+    std::vector<std::shared_ptr<rpc_dispatcher>> dispatchers;
+    std::vector<std::shared_ptr<rpc_connection>> conns;   // per rank; null for the local rank
+    std::vector<uint32_t>                        devices; // remote device per rank
+    std::unique_ptr<rpc_mesh_rank>               local;
+    std::unordered_set<uint64_t>                 local_seen; // graph uids the local rank has run
+    size_t   max_bytes  = 0;
+    uint64_t n_fallback = 0;
+    bool     sequence_logged = false;
+    int64_t  ph_send = 0, ph_local = 0, ph_acks = 0; // per-token phase sums (GGML_RPC_MESH_STATS)
+    uint64_t ph_n = 0;
+};
+
+static void * ggml_backend_rpc_mesh_init(ggml_backend_t * backends, size_t n_backends) {
+    std::vector<size_t> rpc_ranks;
+    std::vector<size_t> local_ranks;
+    for (size_t i = 0; i < n_backends; i++) {
+        (ggml_backend_is_rpc(backends[i]) ? rpc_ranks : local_ranks).push_back(i);
+    }
+    if (n_backends < 2 || rpc_ranks.empty() || rpc_ranks.size() > 2 || local_ranks.size() > 1) {
+        GGML_LOG_WARN("[RPC mesh] unsupported layout (%zu RPC + %zu local ranks), using the default reduction\n",
+                      rpc_ranks.size(), local_ranks.size());
+        return nullptr;
+    }
+    const char * peer_endpoint = std::getenv("GGML_RPC_MESH_PEER");
+    if (rpc_ranks.size() == 2 && (!peer_endpoint || std::strlen(peer_endpoint) >= sizeof(rpc_msg_mesh_init_req::peer_endpoint))) {
+        GGML_LOG_WARN("[RPC mesh] two RPC ranks need GGML_RPC_MESH_PEER=ip:port for their direct link\n");
+        return nullptr;
+    }
+    auto cc = std::make_unique<rpc_mesh_comm>();
+    cc->n = n_backends;
+    cc->dispatchers.resize(n_backends);
+    cc->conns.resize(n_backends);
+    cc->devices.resize(n_backends, 0);
+    const char * max_env = std::getenv("GGML_RPC_MESH_MAX_BYTES");
+    cc->max_bytes = max_env ? (size_t) strtoull(max_env, nullptr, 10) : 16u*1024*1024;
+    for (size_t r : rpc_ranks) {
+        ggml_backend_rpc_context * rpc_ctx = (ggml_backend_rpc_context *) backends[r]->context;
+        for (size_t previous : rpc_ranks) {
+            if (previous == r) {
+                break;
+            }
+            if (cc->dispatchers[previous] == rpc_ctx->dispatcher) {
+                LOG_WARN("[RPC mesh] one rank per endpoint is required\n");
+                return nullptr;
+            }
+        }
+        cc->dispatchers[r] = rpc_ctx->dispatcher;
+        cc->dispatchers[r]->synchronize();
+        cc->conns[r] = rpc_ctx->dispatcher->get_connection();
+        cc->devices[r] = rpc_ctx->device;
+        if (!cc->conns[r]) {
+            return nullptr;
+        }
+    }
+    const uint32_t coord_rank = local_ranks.empty() ? RPC_MESH_NO_RANK : (uint32_t) local_ranks[0];
+
+    // both servers block in MESH_INIT until their peer link is up, so initialize them concurrently
+    std::vector<rpc_msg_mesh_init_rsp> rsp(n_backends);
+    std::vector<uint8_t> sent(n_backends, 0);
+    std::vector<std::thread> threads;
+    for (size_t k = 0; k < rpc_ranks.size(); k++) {
+        threads.emplace_back([&, k]() {
+            const size_t r = rpc_ranks[k];
+            std::lock_guard<std::mutex> graph_lock(cc->conns[r]->graph_mutex);
+            cc->dispatchers[r]->synchronize();
+            std::lock_guard<std::mutex> io_lock(cc->conns[r]->io_mutex);
+            rpc_msg_mesh_init_req req = {};
+            req.device      = cc->devices[r];
+            req.rank        = (uint32_t) r;
+            req.nranks      = (uint32_t) n_backends;
+            req.coord_rank  = coord_rank;
+            req.peer_rank   = rpc_ranks.size() == 2 ? (uint32_t) rpc_ranks[1 - k] : RPC_MESH_NO_RANK;
+            req.peer_listen = k == 0;
+            if (rpc_ranks.size() == 2) {
+                std::strncpy(req.peer_endpoint, peer_endpoint, sizeof(req.peer_endpoint) - 1);
+            }
+            rsp[r] = {};
+            sent[r] = send_rpc_cmd(cc->conns[r]->sock, RPC_CMD_MESH_INIT, &req, sizeof(req), &rsp[r], sizeof(rsp[r]));
+        });
+    }
+    for (auto & t : threads) {
+        t.join();
+    }
+    std::string links;
+    for (size_t r : rpc_ranks) {
+        RPC_STATUS_ASSERT(sent[r]);
+        if (!rsp[r].ok) {
+            GGML_LOG_WARN("[RPC mesh] rank %zu could not join the mesh, using the default reduction\n", r);
+            return nullptr;
+        }
+        links += " rank" + std::to_string(r) + "(coord=" + (coord_rank == RPC_MESH_NO_RANK ? "-" : rsp[r].coord_nd ? "ND" : "TCP") +
+                 ",peer=" + (rpc_ranks.size() < 2 ? "-" : rsp[r].peer_nd ? "ND" : "TCP") + ")";
+    }
+    if (coord_rank != RPC_MESH_NO_RANK) {
+        cc->local = std::make_unique<rpc_mesh_rank>(backends[coord_rank], coord_rank, (uint32_t) n_backends);
+        for (size_t r : rpc_ranks) {
+            cc->conns[r]->sock->set_async_send(RPC_MESH_ASYNC_SEND);
+            cc->local->links.push_back({ (uint32_t) r, cc->conns[r]->sock });
+        }
+    }
+    if (RPC_MESH_PRIORITY) {
+        rpc_raise_thread_priority();
+    }
+    GGML_LOG_INFO("[RPC mesh] direct all-to-all across %zu ranks (local rank %s):%s\n", n_backends,
+                  coord_rank == RPC_MESH_NO_RANK ? "none" : std::to_string(coord_rank).c_str(), links.c_str());
+    return cc.release();
+}
+
+static void ggml_backend_rpc_mesh_free(void * comm_ctx) {
+    delete static_cast<rpc_mesh_comm *>(comm_ctx);
+}
+
+static bool ggml_backend_rpc_mesh_allreduce_tensor(void * comm_ctx, struct ggml_tensor ** tensors) {
+    // single reductions keep using the coordinator path; the mesh only runs whole sequences
+    GGML_UNUSED(comm_ctx);
+    GGML_UNUSED(tensors);
+    return false;
+}
+
+static bool ggml_backend_rpc_comm_exec_sequence(void * comm_ctx, size_t n_backends, size_t n_subgraphs,
+                                                struct ggml_cgraph ** cgraphs, struct ggml_tensor ** ar_nodes) {
+    auto * cc = static_cast<rpc_mesh_comm *>(comm_ctx);
+    if (cc == nullptr || cc->n != n_backends || n_subgraphs == 0 || n_subgraphs > UINT32_MAX ||
+        cgraphs == nullptr || ar_nodes == nullptr) {
+        return false;
+    }
+    const int64_t t_start = rpc_mesh_now_us();
+    const size_t S = n_subgraphs;
+
+    // eligibility first, before anything is sent: matching contiguous f32 partials everywhere
+    auto fallback = [&](const char * why) {
+        if (cc->n_fallback++ == 0) {
+            GGML_LOG_WARN("[RPC mesh] sequence not eligible (%s), using the default reduction\n", why);
+        }
+        return false;
+    };
+    for (size_t i = 0; i + 1 < S; i++) {
+        const ggml_tensor * t0 = ar_nodes[i];
+        for (size_t j = 0; j < n_backends; j++) {
+            const ggml_tensor * t = ar_nodes[j*S + i];
+            if (t == nullptr || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nbytes(t) != ggml_nbytes(t0) ||
+                ggml_nbytes(t) == 0 || ggml_nbytes(t) > cc->max_bytes) {
+                return fallback("partial shape");
+            }
+        }
+    }
+
+    // one message per server; graphs the server has not cached yet travel inline, in the same
+    // admission order the server applies, so both caches stay mirrored
+    std::vector<std::vector<uint8_t>> msgs(n_backends);
+    std::vector<std::unique_lock<std::mutex>> locks;
+    std::vector<std::unique_lock<std::mutex>> io_locks;
+    std::vector<size_t> ranks; // ranks with a server
+    bool any_graph = false;
+    for (size_t j = 0; j < n_backends; j++) {
+        if (!cc->conns[j]) {
+            continue;
+        }
+        auto & conn = *cc->conns[j];
+        locks.emplace_back(conn.graph_mutex);
+        cc->dispatchers[j]->synchronize();
+        io_locks.emplace_back(conn.io_mutex);
+        ranks.push_back(j);
+        auto & cache = conn.graphs[cc->devices[j]];
+        for (size_t i = 0; i < S; i++) {
+            const ggml_cgraph * cg = cgraphs[j*S + i];
+            if (cg == nullptr || cg->uid == 0 || cg->n_nodes <= 0) {
+                return fallback("graph without uid");
+            }
+            any_graph = any_graph || cache.find(cg->uid) == nullptr;
+        }
+    }
+    // When the graphs change (each time the KV cache view grows) every subgraph of every server is
+    // re-serialized, so the servers are serialized in parallel. Every server is checked before any
+    // graph is admitted, so an ineligible sequence leaves no trace in any cache.
+    auto for_ranks = [&](const std::function<void(size_t)> & fn) {
+        if (!any_graph || ranks.size() < 2) {
+            for (size_t j : ranks) {
+                fn(j);
+            }
+            return;
+        }
+        std::vector<std::thread> workers;
+        workers.reserve(ranks.size() - 1);
+        for (size_t k = 1; k < ranks.size(); k++) {
+            workers.emplace_back(fn, ranks[k]);
+        }
+        fn(ranks[0]);
+        for (auto & t : workers) {
+            t.join();
+        }
+    };
+    std::vector<std::vector<std::vector<uint8_t>>> blobs(n_backends);
+    std::vector<std::vector<size_t>> arena(n_backends);
+    std::vector<uint8_t> too_large(n_backends, 0);
+    // dry run without admitting anything
+    for_ranks([&](size_t j) {
+        auto & cache = cc->conns[j]->graphs[cc->devices[j]];
+        blobs[j].resize(S);
+        arena[j].assign(S, 0);
+        for (size_t i = 0; i < S && !too_large[j]; i++) {
+            const ggml_cgraph * cg = cgraphs[j*S + i];
+            if (cache.find(cg->uid) == nullptr) {
+                arena[j][i] = serialize_graph(cc->devices[j], cg, cc->dispatchers[j].get(), cg->uid, blobs[j][i]);
+                too_large[j] = !cache.cacheable(cg->uid, arena[j][i]);
+            }
+        }
+    });
+    for (size_t j : ranks) {
+        if (too_large[j]) {
+            return fallback("graph too large for the replay cache");
+        }
+    }
+    for_ranks([&](size_t j) {
+        auto & conn  = *cc->conns[j];
+        auto & cache = conn.graphs[cc->devices[j]];
+        std::vector<uint8_t> & buf = msgs[j];
+        auto put = [&](const void * data, size_t size) {
+            buf.insert(buf.end(), (const uint8_t *) data, (const uint8_t *) data + size);
+        };
+        const uint32_t device = cc->devices[j];
+        const uint32_t n_steps = (uint32_t) S;
+        put(&device, sizeof(device));
+        put(&n_steps, sizeof(n_steps));
+        for (size_t i = 0; i < S; i++) {
+            const ggml_cgraph * cg = cgraphs[j*S + i];
+            const uint64_t uid = cg->uid;
+            const uint8_t has_graph = cache.find(uid) == nullptr;
+            put(&uid, sizeof(uid));
+            put(&has_graph, 1);
+            if (has_graph) {
+                if (blobs[j][i].empty()) { // evicted by an admission earlier in this sequence
+                    arena[j][i] = serialize_graph(device, cg, cc->dispatchers[j].get(), uid, blobs[j][i]);
+                }
+                const uint64_t size = blobs[j][i].size();
+                put(&size, sizeof(size));
+                put(blobs[j][i].data(), blobs[j][i].size());
+                cache.insert(uid, arena[j][i]);
+                ++conn.full;
+            } else {
+                ++conn.replay;
+            }
+            const uint8_t has_ar = i + 1 < S;
+            put(&has_ar, 1);
+        }
+    });
+    for (size_t j = 0; j < n_backends; j++) {
+        if (cc->conns[j]) {
+            RPC_STATUS_ASSERT(send_rpc_cmd(cc->conns[j]->sock, RPC_CMD_GRAPH_COMPUTE_SEQ, msgs[j].data(), msgs[j].size()));
+        }
+    }
+    const int64_t t_sent = rpc_mesh_now_us();
+
+    // this process's own shard runs the same sequence on the calling thread
+    if (cc->local) {
+        const size_t j = cc->local->rank;
+        std::vector<ggml_cgraph *> graphs(cgraphs + j*S, cgraphs + (j + 1)*S);
+        std::vector<uint8_t> has_ars(S, 1), seen(S, 0);
+        has_ars[S - 1] = 0;
+        for (size_t i = 0; i < S; i++) {
+            seen[i] = cc->local_seen.count(graphs[i]->uid) != 0;
+        }
+        if (!cc->local->run(graphs, has_ars, seen)) {
+            GGML_ABORT("[RPC mesh] local sequence failed");
+        }
+        if (cc->local_seen.size() > 16384) {
+            cc->local_seen.clear();
+        }
+        for (size_t i = 0; i < S; i++) {
+            cc->local_seen.insert(cgraphs[j*S + i]->uid);
+        }
+    }
+    const int64_t t_local = rpc_mesh_now_us();
+
+    for (size_t j = 0; j < n_backends; j++) {
+        if (!cc->conns[j]) {
+            continue;
+        }
+        rpc_msg_graph_compute_seq_rsp rsp = {};
+        RPC_STATUS_ASSERT(recv_msg(cc->conns[j]->sock, &rsp, sizeof(rsp)) && rsp.ok == 1);
+    }
+    if (RPC_MESH_STATS) {
+        const int64_t t_acks = rpc_mesh_now_us();
+        cc->ph_send  += t_sent - t_start;
+        cc->ph_local += t_local - t_sent;
+        cc->ph_acks  += t_acks - t_local;
+        if (++cc->ph_n % RPC_MESH_STATS == 0) {
+            fprintf(stderr, "[RPC mesh] coordinator per token: build+send seq msgs %.0f us | local sequence %.2f ms | wait worker acks %.0f us\n",
+                    double(cc->ph_send)/cc->ph_n, double(cc->ph_local)/cc->ph_n/1000.0, double(cc->ph_acks)/cc->ph_n);
+            cc->ph_send = cc->ph_local = cc->ph_acks = 0;
+            cc->ph_n = 0;
+        }
+    }
+    if (cc->local) {
+        cc->local->end_sequence(t_start, "coordinator");
+    }
+    if (!cc->sequence_logged) {
+        GGML_LOG_INFO("[RPC mesh] coordinator rank %s: completed batched sequence (%zu graphs per rank)\n",
+                      cc->local ? std::to_string(cc->local->rank).c_str() : "none", n_subgraphs);
+        cc->sequence_logged = true;
+    }
+    return true;
+}
+
 static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (std::strcmp(name, "ggml_backend_rpc_add_server") == 0) {
         return (void *)ggml_backend_rpc_add_server;
@@ -3337,14 +5206,34 @@ static void * ggml_backend_rpc_get_proc_address(ggml_backend_reg_t reg, const ch
     if (std::strcmp(name, "ggml_backend_rpc_start_server") == 0) {
         return (void *)ggml_backend_rpc_start_server;
     }
-    if (std::strcmp(name, "ggml_backend_comm_init") == 0) {
-        return (void *)ggml_backend_rpc_comm_init;
-    }
-    if (std::strcmp(name, "ggml_backend_comm_free") == 0) {
-        return (void *)ggml_backend_rpc_comm_free;
-    }
-    if (std::strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
-        return (void *)ggml_backend_rpc_comm_allreduce_tensor;
+    // direct all-to-all mesh for tensor parallelism, opt-in
+    static const bool mesh = [] {
+        const char * value = std::getenv("GGML_RPC_MESH");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (mesh) {
+        if (std::strcmp(name, "ggml_backend_comm_init") == 0) {
+            return (void *)ggml_backend_rpc_mesh_init;
+        }
+        if (std::strcmp(name, "ggml_backend_comm_free") == 0) {
+            return (void *)ggml_backend_rpc_mesh_free;
+        }
+        if (std::strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
+            return (void *)ggml_backend_rpc_mesh_allreduce_tensor;
+        }
+        if (std::strcmp(name, "ggml_backend_comm_exec_sequence") == 0) {
+            return (void *)ggml_backend_rpc_comm_exec_sequence;
+        }
+    } else {
+        if (std::strcmp(name, "ggml_backend_comm_init") == 0) {
+            return (void *)ggml_backend_rpc_comm_init;
+        }
+        if (std::strcmp(name, "ggml_backend_comm_free") == 0) {
+            return (void *)ggml_backend_rpc_comm_free;
+        }
+        if (std::strcmp(name, "ggml_backend_comm_allreduce_tensor") == 0) {
+            return (void *)ggml_backend_rpc_comm_allreduce_tensor;
+        }
     }
     return NULL;
 

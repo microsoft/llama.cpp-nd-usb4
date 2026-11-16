@@ -366,6 +366,33 @@ endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
 
+if (GGML_RPC AND NOT GGML_BACKEND_DL)
+    add_executable(test-rpc-cachefusion test-rpc-cachefusion.cpp)
+    target_include_directories(test-rpc-cachefusion PRIVATE ../ggml/src)
+    target_link_libraries(test-rpc-cachefusion PRIVATE ggml ggml-rpc)
+    add_executable(test-rpc-usecounts test-rpc-usecounts.cpp)
+    target_include_directories(test-rpc-usecounts PRIVATE ../ggml/src)
+    target_link_libraries(test-rpc-usecounts PRIVATE ggml ggml-rpc)
+    if (GGML_VULKAN)
+        # Manual fixture: requires two RPC endpoints and local Vulkan0.
+        add_executable(test-boundaries test-boundaries.cpp)
+        target_include_directories(test-boundaries PRIVATE ../ggml/src)
+        target_link_libraries(test-boundaries PRIVATE ggml ggml-rpc)
+        add_executable(test-vulkan-q4-decode test-vulkan-q4-decode.cpp)
+        target_include_directories(test-vulkan-q4-decode PRIVATE ../ggml/src)
+        target_link_libraries(test-vulkan-q4-decode PRIVATE ggml ggml-rpc)
+    endif()
+    if (GGML_CPU)
+        llama_build_and_test(test-rpc-graph-cache.cpp LINK ggml ggml-rpc ggml-cpu)
+        target_include_directories(test-rpc-graph-cache PRIVATE ../ggml/src)
+    endif()
+endif()
+
+if (GGML_CPU AND NOT GGML_BACKEND_DL)
+    llama_build_and_test(test-meta-backport.cpp LINK ggml ggml-cpu)
+    target_include_directories(test-meta-backport PRIVATE ../ggml/src)
+endif()
+
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 
 if (BUILD_SHARED_LIBS)

@@ -967,3 +967,173 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         GGML_ABORT("fatal error");
     }
 }
+
+// Qwen3 attention, TP3 C3 fusion. The kernels below were written by the GEAK opt node in opt-only runs on fixtures
+// that launch ggml's rms_norm_f32<256, true>, rope_neox and k_set_rows unchanged, compared exactly (rtol = atol = 0)
+// (tp3-c3-kv, tp3-c3-q, 2026-10-28). They assume what the fusion checks in ggml-cuda.cu guarantee: head size =
+// n_dims = 128, NEOX, no frequency factors, freq_scale = 1, ext_factor = 0, attn_factor = 1, f32 contiguous rows.
+// 128 threads per (head, token); the sum of squares keeps rms_norm_f32<256>'s order: four wave partials, then a
+// second wave32 butterfly over them padded with zeros. The K side of kv_norm_rope_set_rows takes q_norm_rope's
+// arithmetic: the KV run's own winner (normalization kept in registers) passed the fixture but differed from
+// rope_neox in 18 of 21.9M f16 values (c3exact.cu); this form differs in none.
+
+// K and V: RMS_NORM * k_norm + NEOX RoPE of the K head into K cache row k_idx[token], and the V head into V cache row
+// v_idx[token], both cast to f16. The K side has q_norm_rope<1>'s arithmetic, which is exact against rms_norm_f32
+// + rope_neox.
+static __global__ __launch_bounds__(128) void kv_norm_rope_set_rows(
+        const float * __restrict__ k, const float * __restrict__ v, const float * __restrict__ mul,
+        const int32_t * __restrict__ pos, const int64_t * __restrict__ k_idx, const int64_t * __restrict__ v_idx,
+        half * __restrict__ k_cache, half * __restrict__ v_cache, const int64_t k_stride, const int64_t v_stride,
+        const int heads, const float eps, const float theta_scale, const int ncols) {
+    const int tid = threadIdx.x;
+    const int head = blockIdx.x;
+    const int token = blockIdx.y;
+    const int64_t base = ((int64_t) token * heads + head) * ncols;
+    const float * x = k + base;
+
+    __shared__ float s_sum[32];
+    __shared__ volatile float normed[128];
+
+    v_cache[v_idx[token] * v_stride + (int64_t) head * ncols + tid] = ggml_cuda_cast<half>(v[base + tid]);
+
+    float tmp = 0.0f;
+    float first_x = 0.0f;
+    for (int col = tid; col < ncols; col += 128) {
+        const float xi = x[col];
+        if (col == tid) {
+            first_x = xi;
+        }
+        tmp += xi * xi;
+    }
+
+    tmp = block_reduce<block_reduce_method::SUM, 128>(tmp, s_sum);
+
+    const float mean = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    for (int col = tid; col < ncols; col += 128) {
+        const float xi = col == tid ? first_x : x[col];
+        normed[col] = scale * xi * mul[col];
+    }
+    __syncthreads();
+
+    const int i0 = 2 * tid;
+    if (i0 < ncols) {
+        const float theta_base = pos[token] * powf(theta_scale, i0 / 2.0f);
+        const float freq_factor = 1.0f;
+        const rope_corr_dims corr_dims = {{0.0f, 0.0f}};
+        float cos_theta;
+        float sin_theta;
+        rope_yarn<true>(theta_base / freq_factor, 1.0f, corr_dims, i0, 0.0f, 1.0f, cos_theta, sin_theta);
+
+        const float x0 = normed[tid];
+        const float x1 = normed[tid + ncols / 2];
+        half * dst = k_cache + k_idx[token] * k_stride + (int64_t) head * ncols;
+        dst[tid]             = ggml_cuda_cast<half>(x0 * cos_theta - x1 * sin_theta);
+        dst[tid + ncols / 2] = ggml_cuda_cast<half>(x0 * sin_theta + x1 * cos_theta);
+    }
+}
+
+// Q: RMS_NORM * q_norm + NEOX RoPE of the Q head into the f32 ROPE tensor. Each 128-thread x slice owns one head;
+// heads_per_block heads share a block. The normed row goes through a volatile LDS buffer so that no arithmetic is
+// contracted across the norm and the rotation.
+template <int heads_per_block>
+static __global__ __launch_bounds__(128 * heads_per_block) void q_norm_rope(
+        const float * __restrict__ x,
+        float * __restrict__ dst,
+        const float * __restrict__ mul,
+        const int32_t * __restrict__ pos,
+        const int ncols,
+        const int heads,
+        const float eps,
+        const float theta_scale) {
+    const int tid = threadIdx.x;
+    const int local_head = threadIdx.y;
+    const int head = blockIdx.x * heads_per_block + local_head;
+    const int token = blockIdx.y;
+    const int64_t base = ((int64_t) token * heads + head) * ncols;
+    x += base;
+    dst += base;
+
+    __shared__ float s_sum[heads_per_block][32];
+    __shared__ volatile float normed[heads_per_block][128];
+
+    float tmp = 0.0f;
+    float first_x = 0.0f;
+    for (int col = tid; col < ncols; col += 128) {
+        const float xi = x[col];
+        if (col == tid) {
+            first_x = xi;
+        }
+        tmp += xi * xi;
+    }
+
+    // rms_norm_f32<256>'s waves 4..7 contain only +0: the same zero-padded second butterfly without those waves.
+    tmp = block_reduce<block_reduce_method::SUM, 128>(tmp, s_sum[local_head]);
+
+    // ncols stays a runtime operand: no compile-time multiplication by 1/128.
+    const float mean = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    for (int col = tid; col < ncols; col += 128) {
+        const float xi = col == tid ? first_x : x[col];
+        normed[local_head][col] = scale * xi * mul[col];
+    }
+    __syncthreads();
+
+    const int i0 = 2 * tid;
+    if (i0 < ncols) {
+        const float theta_base = pos[token] * powf(theta_scale, i0 / 2.0f);
+        const float freq_factor = 1.0f;
+        const rope_corr_dims corr_dims = {{0.0f, 0.0f}};
+        float cos_theta;
+        float sin_theta;
+        rope_yarn<true>(theta_base / freq_factor, 1.0f, corr_dims, i0, 0.0f, 1.0f, cos_theta, sin_theta);
+
+        const float x0 = normed[local_head][tid];
+        const float x1 = normed[local_head][tid + ncols / 2];
+        dst[tid] = ggml_cuda_cast<float>(x0 * cos_theta - x1 * sin_theta);
+        dst[tid + ncols / 2] = ggml_cuda_cast<float>(x0 * sin_theta + x1 * cos_theta);
+    }
+}
+
+static float ggml_cuda_norm_rope_theta_scale(const ggml_tensor * rope) {
+    float freq_base;
+    memcpy(&freq_base, (const int32_t *) rope->op_params + 5, sizeof(float));
+    return powf(freq_base, -2.0f / 128);
+}
+
+void ggml_cuda_op_q_norm_rope(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul,
+                              ggml_tensor * rope) {
+    const ggml_tensor * x = rms_norm->src[0];
+    const ggml_tensor * w = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    float eps;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    const int heads  = (int) x->ne[1];
+    const int tokens = (int) x->ne[2];
+    const float theta_scale = ggml_cuda_norm_rope_theta_scale(rope);
+    if (heads % 4 == 0 && heads*tokens >= 128) {
+        q_norm_rope<4><<<dim3(heads / 4, tokens, 1), dim3(128, 4, 1), 0, ctx.stream()>>>(
+            (const float *) x->data, (float *) rope->data, (const float *) w->data,
+            (const int32_t *) rope->src[1]->data, 128, heads, eps, theta_scale);
+    } else {
+        q_norm_rope<1><<<dim3(heads, tokens, 1), dim3(128, 1, 1), 0, ctx.stream()>>>(
+            (const float *) x->data, (float *) rope->data, (const float *) w->data,
+            (const int32_t *) rope->src[1]->data, 128, heads, eps, theta_scale);
+    }
+}
+
+void ggml_cuda_op_kv_norm_rope_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul,
+                                        ggml_tensor * rope, ggml_tensor * k_set_rows, ggml_tensor * v_set_rows) {
+    const ggml_tensor * x = rms_norm->src[0];
+    const ggml_tensor * w = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    float eps;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    const int heads = (int) x->ne[1];
+    kv_norm_rope_set_rows<<<dim3(heads, (unsigned) x->ne[2], 1), 128, 0, ctx.stream()>>>(
+        (const float *) x->data, (const float *) v_set_rows->src[0]->data, (const float *) w->data,
+        (const int32_t *) rope->src[1]->data, (const int64_t *) k_set_rows->src[1]->data,
+        (const int64_t *) v_set_rows->src[1]->data, (half *) k_set_rows->data, (half *) v_set_rows->data,
+        k_set_rows->nb[1] / sizeof(half), v_set_rows->nb[1] / sizeof(half), heads, eps,
+        ggml_cuda_norm_rope_theta_scale(rope), 128);
+}

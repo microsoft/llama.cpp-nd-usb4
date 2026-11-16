@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <cstring>
 #include <algorithm>
 #include <unordered_map>
 #include <vector>
@@ -563,6 +564,38 @@ void ggml_backend_tensor_set_2d(struct ggml_tensor * tensor, const void * data, 
     GGML_ASSERT(tensor);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
     GGML_ASSERT(buf != NULL && "tensor buffer not set");
+
+    // Opt-in loading experiment: pack only contiguous destination rows for an
+    // RPC buffer lacking a native2Dsetter. Reuse existing SET_TENSOR framing.
+    static const bool pack_rpc = [] {
+        const char * value = std::getenv("GGML_RPC_PACK_2D");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    constexpr size_t pack_limit = 4*1024*1024;
+    if (pack_rpc && buf->iface.set_tensor_2d == NULL && n_copies > 1 && size > 0 &&
+            size <= pack_limit && stride_tensor == size &&
+            std::strncmp(ggml_backend_buffer_name(buf), "RPC", 3) == 0) {
+        GGML_ASSERT(tensor->data != NULL);
+        GGML_ASSERT(offset <= ggml_nbytes(tensor));
+        GGML_ASSERT(n_copies <= (ggml_nbytes(tensor) - offset)/size);
+        GGML_ASSERT(stride_data == 0 || n_copies - 1 <= (SIZE_MAX - size)/stride_data);
+        const size_t rows_per_chunk = std::min(n_copies, pack_limit/size);
+        std::vector<uint8_t> packed(rows_per_chunk*size);
+        size_t chunks = 0;
+        for (size_t row = 0; row < n_copies;) {
+            const size_t rows = std::min(rows_per_chunk, n_copies - row);
+            for (size_t j = 0; j < rows; ++j) {
+                memcpy(packed.data() + j*size, (const char *) data + (row + j)*stride_data, size);
+            }
+            ggml_backend_tensor_set(tensor, packed.data(), offset + row*size, rows*size);
+            row += rows;
+            chunks++;
+        }
+        // One summary per2Dupload, not per row; bounded and useful to verify use.
+        GGML_LOG_INFO("RPC_PACK_2D rows=%zu row_bytes=%zu chunks=%zu total_bytes=%zu\n",
+            n_copies, size, chunks, n_copies*size);
+        return;
+    }
 
     if (n_copies <= 1 || buf->iface.set_tensor_2d == NULL) {
         for (size_t i = 0; i < n_copies; i++) {

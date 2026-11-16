@@ -4,18 +4,24 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-cpp.h"
+#include <cinttypes>
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <tuple>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1866,6 +1872,82 @@ static ggml_guid_t ggml_backend_meta_guid() {
     return &guid;
 }
 
+// One persistent reader per remote connection. The coordinator does not touch
+// either connection between start() and wait(); all jobs finish before graph or
+// scratch state is changed. No additional ND adapter/connection is opened.
+class ggml_meta_host_reader {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::condition_variable finished;
+    const ggml_tensor * tensor = nullptr;
+    void * data = nullptr;
+    size_t bytes = 0;
+    bool write = false;
+    bool pending = false;
+    bool stopping = false;
+    std::exception_ptr failure;
+    std::thread thread; // Construct last: run() must see initialized job state.
+
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex);
+        for (;;) {
+            wake.wait(lock, [&] { return pending || stopping; });
+            if (stopping) {
+                return;
+            }
+            const ggml_tensor * t = tensor;
+            void * dst = data;
+            const size_t n = bytes;
+            const bool put = write;
+            lock.unlock();
+            std::exception_ptr error;
+            try {
+                if (put) {
+                    ggml_backend_tensor_set(const_cast<ggml_tensor *>(t), dst, 0, n);
+                } else {
+                    ggml_backend_tensor_get(t, dst, 0, n);
+                }
+            } catch (...) {
+                error = std::current_exception();
+            }
+            lock.lock();
+            failure = error;
+            pending = false;
+            finished.notify_one();
+        }
+    }
+
+public:
+    ggml_meta_host_reader() : thread([this] { run(); }) {}
+    ~ggml_meta_host_reader() {
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            finished.wait(lock, [&] { return !pending; });
+            stopping = true;
+        }
+        wake.notify_one();
+        thread.join();
+    }
+    void start(const ggml_tensor * job_tensor, void * job_data, size_t job_bytes, bool write_job = false) {
+        std::lock_guard<std::mutex> lock(mutex);
+        GGML_ASSERT(!pending);
+        tensor = job_tensor;
+        data = job_data;
+        bytes = job_bytes;
+        write = write_job;
+        failure = nullptr;
+        pending = true;
+        wake.notify_one();
+    }
+    void wait() {
+        std::unique_lock<std::mutex> lock(mutex);
+        finished.wait(lock, [&] { return !pending; });
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    }
+};
+
 struct ggml_backend_meta_context {
     struct cgraph_config {
         ggml_cgraph * cgraph_main = nullptr;
@@ -1898,6 +1980,12 @@ struct ggml_backend_meta_context {
 
     void *                               comm_ctx       = nullptr;
     ggml_backend_comm_allreduce_tensor_t comm_allreduce = nullptr;
+    ggml_backend_comm_exec_sequence_t    comm_exec_seq  = nullptr;
+    std::vector<float> host_reduce_scratch;
+    std::unique_ptr<ggml_meta_host_reader> host_readers[2];
+    ggml_backend_buffer_ptr host_upload;
+    uint64_t queued_uploads = 0;
+    bool upload_supported = false;
 
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
@@ -1917,6 +2005,12 @@ struct ggml_backend_meta_context {
         }
         name += ")";
 
+        if (n_devs == 3) {
+            using supported_fn = bool (*)(ggml_backend_t);
+            auto supported = (supported_fn) ggml_backend_reg_get_proc_address(
+                ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[2])), "ggml_backend_vk_boundary_upload_supported");
+            upload_supported = supported && supported(simple_backends[2]);
+        }
         if (n_devs > 1) {
             ggml_backend_comm_init_t comm_init = (ggml_backend_comm_init_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_init");
@@ -1929,10 +2023,21 @@ struct ggml_backend_meta_context {
                 ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
                     ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_allreduce_tensor");
             GGML_ASSERT(comm_allreduce != nullptr);
+            // optional: whole-token dispatch, one round-trip per token instead of per reduction
+            comm_exec_seq = (ggml_backend_comm_exec_sequence_t)
+                ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(
+                    ggml_backend_get_device(simple_backends[0])), "ggml_backend_comm_exec_sequence");
         }
     }
 
     ~ggml_backend_meta_context() {
+        for (auto & reader : host_readers) {
+            reader.reset();
+        }
+        if (host_upload) {
+            ggml_backend_synchronize(backend_configs[2].backend);
+            host_upload.reset();
+        }
         if (comm_ctx != nullptr) {
             ggml_backend_comm_free_t comm_free = (ggml_backend_comm_free_t) ggml_backend_reg_get_proc_address(
                 ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_configs[0].backend)), "ggml_backend_comm_free");
@@ -2022,6 +2127,14 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
             GGML_ASSERT(size   % chunk_size_full == 0);
             const int64_t i_start =  offset        /chunk_size_full;
             const int64_t i_stop  = (offset + size)/chunk_size_full;
+            // A simple backend without get_tensor_async (RPC) blocks for a whole network round trip, so the pieces of a
+            // large read (the logits every token) are fetched from all backends at once instead of one after another.
+            bool parallel = n_backends > 1 && size >= 64*1024;
+            for (size_t j = 0; parallel && j < n_backends; j++) {
+                ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
+                parallel = simple_backend->iface.get_tensor_async == nullptr && simple_backend->iface.get_tensor_2d_async == nullptr;
+            }
+            std::vector<std::thread> workers;
             size_t offset_j = 0;
             for (size_t j = 0; j < n_backends; j++){
                 ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
@@ -2030,9 +2143,21 @@ static void ggml_backend_meta_get_tensor_async(ggml_backend_t backend, const ggm
                 if (chunk_size_j == 0) {
                     continue;
                 }
-                ggml_backend_tensor_get_2d_async(simple_backend, simple_tensor, (char *) data + offset_j, offset, chunk_size_j,
-                    i_stop - i_start, chunk_size_j, chunk_size_full);
+                char * data_j = (char *) data + offset_j;
+                const size_t n_copies = i_stop - i_start;
+                if (parallel && j + 1 < n_backends) {
+                    workers.emplace_back([=]() {
+                        ggml_backend_tensor_get_2d_async(simple_backend, simple_tensor, data_j, offset, chunk_size_j,
+                            n_copies, chunk_size_j, chunk_size_full);
+                    });
+                } else {
+                    ggml_backend_tensor_get_2d_async(simple_backend, simple_tensor, data_j, offset, chunk_size_j,
+                        n_copies, chunk_size_j, chunk_size_full);
+                }
                 offset_j += chunk_size_j;
+            }
+            for (std::thread & w : workers) {
+                w.join();
             }
             GGML_ASSERT(offset_j == chunk_size_full);
         } break;
@@ -2055,8 +2180,51 @@ static void ggml_backend_meta_synchronize(ggml_backend_t backend) {
     }
 }
 
+// GGML_META_TIMING=N: every N graph computes, print where the coordinator's time goes per call:
+// outside graph_compute (llama graph build, sampling, logits), preparation (incl. subgraph rebuilds),
+// and the remaining compute (the sequence / per-subgraph path)
+struct ggml_meta_timing {
+    uint64_t every = 0, n = 0, rebuilds = 0;
+    int64_t  last_exit = 0, outside = 0, prep = 0, run = 0;
+    static ggml_meta_timing & get() {
+        static ggml_meta_timing t = [] {
+            ggml_meta_timing x;
+            if (const char * e = std::getenv("GGML_META_TIMING")) x.every = strtoull(e, nullptr, 10);
+            return x;
+        }();
+        return t;
+    }
+    static int64_t now() { return ggml_time_us(); }
+};
+
+struct ggml_meta_timing_scope {
+    ggml_meta_timing & t = ggml_meta_timing::get();
+    int64_t t_enter = 0, t_prep = 0;
+    bool rebuild = false;
+    ggml_meta_timing_scope() { if (t.every) { t_enter = ggml_meta_timing::now(); } }
+    void prepared(bool rb) { if (t.every) { t_prep = ggml_meta_timing::now(); rebuild = rb; } }
+    ~ggml_meta_timing_scope() {
+        if (!t.every) return;
+        const int64_t t_exit = ggml_meta_timing::now();
+        if (t.last_exit) t.outside += t_enter - t.last_exit;
+        if (!t_prep) t_prep = t_exit;
+        t.prep += t_prep - t_enter;
+        t.run  += t_exit - t_prep;
+        t.rebuilds += rebuild;
+        t.last_exit = t_exit;
+        if (++t.n % t.every == 0) {
+            fprintf(stderr, "[meta timing] %llu calls: outside %.2f ms | prep %.3f ms (rebuilds %llu) | run %.2f ms per call\n",
+                    (unsigned long long) t.every, double(t.outside)/t.every/1000.0, double(t.prep)/t.every/1000.0,
+                    (unsigned long long) t.rebuilds, double(t.run)/t.every/1000.0);
+            t.outside = t.prep = t.run = 0;
+            t.rebuilds = 0;
+        }
+    }
+};
+
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
+    ggml_meta_timing_scope timing;
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
 
@@ -2278,7 +2446,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             int i_start = 0;
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
-                if (node->view_src != nullptr && node->view_src->op == GGML_OP_NONE && ggml_backend_buffer_is_host(node->view_src->buffer)) {
+                if (ggml_backend_meta_is_host_view(node)) {
                     continue;
                 }
                 const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(node, /*assume_sync =*/ false);
@@ -2471,6 +2639,137 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             step_cgraphs[j_dst] = cgraph_aux;
         };
 
+        // Rank 2 is the local GPU backend. Preserve (rank 0 + rank 2) + rank 1
+        // while overlapping remote transfers with local computation.
+        static const bool local_reduce = [] {
+            const char * value = std::getenv("GGML_META_LOCAL_REDUCE");
+            return value && std::strcmp(value, "1") == 0;
+        }();
+        if (local_reduce && n_backends == 3 &&
+                std::strncmp(ggml_backend_name(backend_ctx->backend_configs[0].backend), "RPC", 3) == 0 &&
+                std::strncmp(ggml_backend_name(backend_ctx->backend_configs[1].backend), "RPC", 3) == 0 &&
+                (std::strncmp(ggml_backend_name(backend_ctx->backend_configs[2].backend), "Vulkan", 6) == 0 ||
+                 std::strncmp(ggml_backend_name(backend_ctx->backend_configs[2].backend), "ROCm", 4) == 0 ||
+                 std::strncmp(ggml_backend_name(backend_ctx->backend_configs[2].backend), "CUDA", 4) == 0)) {
+            auto & root = backend_ctx->backend_configs[2];
+            static const bool host_reduce = [] {
+                const char * value = std::getenv("GGML_META_HOST_REDUCE");
+                return value && std::strcmp(value, "1") == 0;
+            }();
+            ggml_tensor * node[3];
+            bool host_eligible = host_reduce;
+            for (size_t j = 0; j < 3; ++j) {
+                auto & bc = backend_ctx->backend_configs[j];
+                node[j] = bc.cgraphs[i].cgraph_main->nodes[bc.cgraphs[i].cgraph_main->n_nodes - 1];
+                host_eligible = host_eligible && node[j]->type == GGML_TYPE_F32 && ggml_is_contiguous(node[j]);
+            }
+            const size_t bytes = ggml_nbytes(node[2]);
+            // Keep this experimental host path bounded to small activations.
+            if (host_eligible && bytes > 0 && bytes <= 4*1024*1024 &&
+                    ggml_nbytes(node[0]) == bytes && ggml_nbytes(node[1]) == bytes) {
+                const size_t count = bytes/sizeof(float);
+                auto & scratch = backend_ctx->host_reduce_scratch;
+                scratch.resize(3*count);
+                float * sum = scratch.data();
+                float * local = sum + count;
+                float * other = local + count;
+                static const bool overlap_reads = [] {
+                    const char * value = std::getenv("GGML_META_OVERLAP_READS");
+                    return value && std::strcmp(value, "1") == 0;
+                }();
+                static const bool overlap_writes = [] {
+                    const char * value = std::getenv("GGML_META_OVERLAP_WRITES");
+                    return value && std::strcmp(value, "1") == 0;
+                }();
+                if (overlap_reads && !backend_ctx->host_readers[0]) {
+                    backend_ctx->host_readers[0].reset(new ggml_meta_host_reader());
+                    backend_ctx->host_readers[1].reset(new ggml_meta_host_reader());
+                }
+                if (overlap_reads) {
+                    backend_ctx->host_readers[0]->start(node[0], sum, bytes);
+                    backend_ctx->host_readers[1]->start(node[1], other, bytes);
+                }
+                ggml_backend_synchronize(root.backend);
+                ggml_backend_tensor_get(node[2], local, 0, bytes);
+                // GET replies are ordered after the workers' existing graph completion.
+                if (overlap_reads) {
+                    backend_ctx->host_readers[0]->wait();
+                    backend_ctx->host_readers[1]->wait();
+                } else {
+                    ggml_backend_tensor_get(node[0], sum, 0, bytes);
+                    ggml_backend_tensor_get(node[1], other, 0, bytes);
+                }
+                // Two passes preserve an f32 rounding point and the baseline grouping.
+                for (size_t k = 0; k < count; ++k) {
+                    sum[k] = sum[k] + local[k];
+                }
+                for (size_t k = 0; k < count; ++k) {
+                    sum[k] = sum[k] + other[k];
+                }
+                if (overlap_reads && overlap_writes) {
+                    // Prior read jobs have joined, and all readers only read the
+                    // completed sum until both sends consume it and join below.
+                    backend_ctx->host_readers[0]->start(node[0], sum, bytes, true);
+                    backend_ctx->host_readers[1]->start(node[1], sum, bytes, true);
+                }
+                static const bool queued_upload = [] {
+                    const char * value = std::getenv("GGML_META_QUEUED_UPLOAD");
+                    return value && std::strcmp(value, "1") == 0;
+                }();
+                auto & upload = backend_ctx->host_upload;
+                if (queued_upload && backend_ctx->upload_supported && std::strcmp(ggml_backend_name(root.backend), "Vulkan0") == 0) {
+                    auto buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(root.backend));
+                    // Synchronization above completed every previous upload before reuse or growth.
+                    if (buft && (!upload || ggml_backend_buffer_get_size(upload.get()) < bytes)) {
+                        upload.reset(ggml_backend_buft_alloc_buffer(buft, bytes));
+                        if (upload && ggml_backend_buffer_get_type(upload.get()) != buft) {
+                            upload.reset();
+                        }
+                    }
+                }
+                if (queued_upload && upload && ggml_backend_buffer_get_base(upload.get())) {
+                    // Remote reads may overwrite sum next segment; upload has independent storage.
+                    void * data = ggml_backend_buffer_get_base(upload.get());
+                    std::memcpy(data, sum, bytes);
+                    ggml_backend_tensor_set_async(root.backend, node[2], data, 0, bytes);
+                    const auto calls = ++backend_ctx->queued_uploads;
+                    if (calls == 1 || calls % 4096 == 0) {
+                        GGML_LOG_INFO("META_QUEUED_UPLOAD calls=%" PRIu64 " bytes=%zu\n", calls, bytes);
+                    }
+                } else {
+                    ggml_backend_tensor_set(node[2], sum, 0, bytes);
+                }
+                if (overlap_reads && overlap_writes) {
+                    backend_ctx->host_readers[0]->wait();
+                    backend_ctx->host_readers[1]->wait();
+                } else {
+                    ggml_backend_tensor_set(node[0], sum, 0, bytes);
+                    ggml_backend_tensor_set(node[1], sum, 0, bytes);
+                }
+                return GGML_STATUS_SUCCESS;
+            }
+            for (size_t source = 0; source < 2; ++source) {
+                step_cgraphs[2] = nullptr;
+                push_data(source, 2, source);
+                if (source == 0) {
+                    // Match the baseline's first ADD operand order: 0 + 2.
+                    auto * add = step_cgraphs[2]->nodes[0];
+                    std::swap(add->src[0], add->src[1]);
+                }
+                const ggml_status status = ggml_backend_graph_compute_async(root.backend, step_cgraphs[2]);
+                if (status != GGML_STATUS_SUCCESS) {
+                    return status;
+                }
+            }
+            ggml_tensor * reduced = root.cgraphs[i].cgraph_main->nodes[root.cgraphs[i].cgraph_main->n_nodes - 1];
+            for (size_t destination = 0; destination < 2; ++destination) {
+                auto & dst = backend_ctx->backend_configs[destination];
+                ggml_tensor * node = dst.cgraphs[i].cgraph_main->nodes[dst.cgraphs[i].cgraph_main->n_nodes - 1];
+                ggml_backend_tensor_copy_async(root.backend, dst.backend, reduced, node);
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+
         size_t offset_j = n_backends/2;
         while ((offset_j & (offset_j - 1)) != 0) {
             offset_j--;
@@ -2528,6 +2827,28 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         return GGML_STATUS_SUCCESS;
     };
 
+    // Whole-token dispatch: hand every backend its ordered (subgraph -> optional allreduce)
+    // sequence so remote backends run it autonomously and reduce directly with each other.
+    // The comm layer validates eligibility and returns false (before any side effect) when
+    // it cannot run the sequence, in which case the per-subgraph path below is used.
+    timing.prepared(needs_rebuild);
+    if (backend_ctx->comm_ctx && backend_ctx->comm_exec_seq && n_backends > 1 && backend_ctx->n_subgraphs > 1) {
+        const size_t S = backend_ctx->n_subgraphs;
+        std::vector<ggml_cgraph *> cgraphs(n_backends * S, nullptr);
+        std::vector<ggml_tensor *> ar_nodes(n_backends * S, nullptr);
+        for (size_t j = 0; j < n_backends; j++) {
+            auto & bcj = backend_ctx->backend_configs[j];
+            for (size_t i = 0; i < S; i++) {
+                ggml_cgraph * cg = bcj.cgraphs[i].cgraph_main;
+                cgraphs[j*S + i] = cg;
+                // an allreduce follows every subgraph except the last
+                ar_nodes[j*S + i] = (i + 1 < S) ? cg->nodes[cg->n_nodes - 1] : nullptr;
+            }
+        }
+        if (backend_ctx->comm_exec_seq(backend_ctx->comm_ctx, n_backends, S, cgraphs.data(), ar_nodes.data())) {
+            return GGML_STATUS_SUCCESS;
+        }
+    }
 
     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
         for (size_t j = 0; j < n_backends; j++) {
@@ -2557,6 +2878,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     return status;
                 }
             }
+
         }
     }
     return GGML_STATUS_SUCCESS;

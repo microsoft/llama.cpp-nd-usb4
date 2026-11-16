@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include <cinttypes>
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
@@ -3412,6 +3413,26 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #undef OCP_DMMV_DATA
 #undef OCP_DMMV_LEN
+
+    const char * address_option = std::getenv("GGML_VK_Q4_ADDRESS");
+    if (address_option && std::strcmp(address_option, "1") == 0 && device->vendor_id == VK_VENDOR_ID_AMD && use_subgroups16) {
+        ggml_vk_create_pipeline(device, device->pipeline_q4_address_f32[0], "mul_mat_vec_id_q4_k_f32_power2",
+            arr_dmmv_id_q4_k_f32_f32_len[SHADER_REDUCTION_MODE_SUBGROUP], arr_dmmv_id_q4_k_f32_f32_data[SHADER_REDUCTION_MODE_SUBGROUP],
+            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1},
+            {subgroup_size16, rm_kq, 1, 1}, 1, true, use_subgroups16, force_subgroup_size16);
+        ggml_vk_create_pipeline(device, device->pipeline_q4_address_f32[1], "mul_mat_vec_id_q6_k_f32_power2",
+            arr_dmmv_id_q6_k_f32_f32_len[SHADER_REDUCTION_MODE_SUBGROUP], arr_dmmv_id_q6_k_f32_f32_data[SHADER_REDUCTION_MODE_SUBGROUP],
+            "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq, 1, 1},
+            {subgroup_size16, rm_kq, 1, 1}, 1, true, use_subgroups16, force_subgroup_size16);
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+        if (device->integer_dot_product) {
+            ggml_vk_create_pipeline(device, device->pipeline_q4_address_q8, "mul_mat_vec_id_q4_k_q8_1_power2",
+                arr_dmmv_id_q4_k_q8_1_f32_len[SHADER_REDUCTION_MODE_SUBGROUP], arr_dmmv_id_q4_k_q8_1_f32_data[SHADER_REDUCTION_MODE_SUBGROUP],
+                "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {rm_kq_int, 1, 1},
+                {subgroup_size, rm_kq_int, 1, 1}, 1, true, use_subgroups, force_subgroup_size);
+        }
+#endif
+    }
 
 #if !defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     GGML_UNUSED(rm_stdq_int);
@@ -8290,6 +8311,27 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         quantize_y = false;
     }
 
+    const bool address_shape = nei1 == 1 && ne12 == 1 && nei0 == 8 && ne11 > 0 && ne11 <= 8 &&
+            (ne11 & (ne11 - 1)) == 0 && src1->type == GGML_TYPE_F32 &&
+            (!quantize_y || src0->type == GGML_TYPE_Q4_K) &&
+            ggml_is_contiguous(src0) && ggml_is_contiguous(src1) &&
+            ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange &&
+            ((ne00 == 4096 && ne01 == 512 && src0->type == GGML_TYPE_Q4_K) ||
+             (ne00 == 512 && ne01 == 4096 && (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q6_K)));
+    vk_pipeline address_pipeline;
+    if (address_shape) {
+        address_pipeline = quantize_y ? ctx->device->pipeline_q4_address_q8 :
+                ctx->device->pipeline_q4_address_f32[src0->type == GGML_TYPE_Q6_K ? 1 : 0];
+    }
+    if (address_pipeline) {
+        dmmv = address_pipeline;
+        static thread_local bool address_logged = false;
+        if (!address_logged) {
+            GGML_LOG_INFO("VK_Q4_ADDRESS_ACTIVE pipeline=%s K=%" PRIu64 " M=%" PRIu64 " input_rows=%" PRIu64 "\n",
+                    dmmv->name.c_str(), ne00, ne01, ne11);
+            address_logged = true;
+        }
+    }
     if (quantize_y) {
         to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
     }
@@ -13642,6 +13684,15 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
 
     ggml_vk_graph_cleanup(ctx);
 
+    for (auto & event : ctx->host_gates) {
+        ctx->device->device.destroyEvent(event);
+    }
+    ctx->host_gates.clear();
+    if (ctx->host_mark_sem.s) {
+        ctx->device->device.destroySemaphore(ctx->host_mark_sem.s);
+        ctx->host_mark_sem = {};
+    }
+
     ggml_vk_destroy_buffer(ctx->prealloc_x);
     ggml_vk_destroy_buffer(ctx->prealloc_y);
     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
@@ -14033,6 +14084,12 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
 
+    if (ret) {
+        // graph dispatches only get barriers against nodes they track, so a later dispatch that
+        // reads this tensor could otherwise overlap the copy
+        ggml_vk_sync_buffers(nullptr, cpy_ctx);
+    }
+
     if (!ret) {
         const size_t staging_size = size * n_copies;
         ggml_vk_ensure_sync_staging_buffer(ctx, staging_size);
@@ -14068,6 +14125,17 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
 static void ggml_backend_vk_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_async(" << size << ")");
     ggml_backend_vk_set_tensor_2d_async(backend, tensor, data, offset, size, 1, size, size);
+    static const bool boundary_upload = [] {
+        const char * value = std::getenv("GGML_META_QUEUED_UPLOAD");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    auto * ctx = (ggml_backend_vk_context *) backend->context;
+    if (boundary_upload && !ctx->device->async_use_transfer_queue && !ctx->compute_ctx.expired()) {
+        // A host wait precedes the upload, not its consumer. Publish the copy's writes
+        // before the next graph; external transfers are not in node dependency tracking.
+        auto subctx = ctx->compute_ctx.lock();
+        ggml_vk_sync_buffers(ctx, subctx);
+    }
 }
 
 static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset,
@@ -14199,6 +14267,8 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 
 void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
+    // the GPU cannot get past a closed host gate, so waiting for it here would never return
+    GGML_ASSERT(!ctx->host_gate_closed && "Vulkan synchronize while a host gate is closed");
 
     bool do_transfer = !ctx->compute_ctx.expired();
 
@@ -17056,6 +17126,8 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+static void * ggml_backend_vk_get_proc_address(ggml_backend_reg_t reg, const char * name);
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
 #if !defined(_WIN32)
@@ -17084,6 +17156,123 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
         return (void *) ggml_backend_vk_fusion_set_enabled;
     }
+    return ggml_backend_vk_get_proc_address(reg, name);
+}
+
+static bool ggml_backend_vk_boundary_upload_supported(ggml_backend_t backend) {
+    const auto * ctx = (const ggml_backend_vk_context *) backend->context;
+    // Keep the experiment on UMA's ordered compute queue, not the separate transfer path.
+    return ctx->device->uma && !ctx->device->async_use_transfer_queue && !vk_perf_logger_enabled &&
+           !ctx->device->serialize_submissions;
+}
+
+// Host gates let a caller record and submit work before its input exists: everything enqueued
+// after a closed gate (for example an upload from pinned host memory the host is still filling,
+// followed by the next graph) waits on the device until the host opens the gate. The RPC mesh
+// uses this to record the next subgraph while the allreduce exchange is still in flight.
+// While a gate is closed nothing may wait for the device (ggml_vk_synchronize asserts this).
+#pragma push_macro("MemoryBarrier")
+#undef MemoryBarrier // winnt.h defines it as a fence intrinsic
+static void * ggml_backend_vk_host_gate_close(ggml_backend_t backend) {
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    GGML_ASSERT(!ctx->host_gate_closed);
+    // a ring of events: each gate is opened and waited past (via a later synchronize) long
+    // before its slot comes around again
+    constexpr size_t n_gates = 8;
+    if (ctx->host_gates.empty()) {
+        for (size_t i = 0; i < n_gates; i++) {
+            ctx->host_gates.push_back(ctx->device->device.createEvent({}));
+        }
+    }
+    const size_t idx = ctx->host_gate_next++ % n_gates;
+    vk::Event & event = ctx->host_gates[idx];
+    ctx->device->device.resetEvent(event);
+
+    ggml_vk_submit_transfer_ctx(ctx);
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    // host writes made before the event is set must be visible to later transfers and shaders
+    vk::MemoryBarrier barrier { vk::AccessFlagBits::eHostWrite,
+                                vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eShaderRead };
+    compute_ctx->s->buffer->buf.waitEvents({ event }, vk::PipelineStageFlagBits::eHost,
+                                           compute_ctx->p->q->stage_flags, { barrier }, {}, {});
+    ctx->host_gate_closed = true;
+    return (void *)(uintptr_t)(idx + 1);
+}
+
+// Host marks: submit everything enqueued so far and return a handle the host can wait on until
+// that work (including readbacks into pinned host memory) has finished, without a full
+// synchronize. Work enqueued afterwards, e.g. the next subgraph behind a closed host gate, keeps
+// the device busy or parked meanwhile.
+static void * ggml_backend_vk_host_mark(ggml_backend_t backend) {
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    if (!ctx->host_mark_sem.s) {
+        vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
+        vk::SemaphoreCreateInfo ci{};
+        ci.setPNext(&tci);
+        ctx->host_mark_sem = { ctx->device->device.createSemaphore(ci), 0 };
+    }
+
+    ggml_vk_submit_transfer_ctx(ctx);
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    GGML_ASSERT(compute_ctx->out_memcpys.empty() && "host marks need readbacks into pinned memory");
+    // device writes must be available to the host once it observes the signal
+    vk::MemoryBarrier barrier { vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite,
+                                vk::AccessFlagBits::eHostRead };
+    compute_ctx->s->buffer->buf.pipelineBarrier(compute_ctx->p->q->stage_flags, vk::PipelineStageFlagBits::eHost,
+                                                {}, { barrier }, {}, {});
+    // a queue signal operation covers all prior device work and memory accesses, and observing
+    // its value on the host is a defined device-to-host synchronization
+    ctx->host_mark_sem.value++;
+    compute_ctx->s->signal_semaphores.push_back(ctx->host_mark_sem);
+    ggml_vk_ctx_end(compute_ctx);
+    for (auto & cpy : compute_ctx->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    compute_ctx->in_memcpys.clear();
+    ggml_vk_submit(compute_ctx, {});
+    ctx->submit_pending = true;
+    ctx->compute_ctx.reset();
+    return (void *)(uintptr_t)ctx->host_mark_sem.value;
+}
+
+static void ggml_backend_vk_host_mark_wait(ggml_backend_t backend, void * mark) {
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    const uint64_t value = (uint64_t)(uintptr_t)mark;
+    while (ctx->device->device.getSemaphoreCounterValue(ctx->host_mark_sem.s) < value) {
+        for (uint32_t i = 0; i < 16; ++i) {
+            YIELD();
+        }
+    }
+}
+
+#pragma pop_macro("MemoryBarrier")
+
+static void ggml_backend_vk_host_gate_open(ggml_backend_t backend, void * gate) {
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    const size_t idx = (size_t)(uintptr_t)gate - 1;
+    GGML_ASSERT(ctx->host_gate_closed && idx < ctx->host_gates.size());
+    ctx->device->device.setEvent(ctx->host_gates[idx]);
+    ctx->host_gate_closed = false;
+}
+
+static void * ggml_backend_vk_get_proc_address(ggml_backend_reg_t reg, const char * name) {
+    const bool host_waits_supported = !vk_perf_logger_enabled && getenv("GGML_VK_SERIALIZE_SUBMISSIONS") == nullptr;
+    if (strcmp(name, "ggml_backend_vk_boundary_upload_supported") == 0) {
+        return (void *)ggml_backend_vk_boundary_upload_supported;
+    }
+    if (strcmp(name, "ggml_backend_host_gate_close") == 0) {
+        return host_waits_supported ? (void *)ggml_backend_vk_host_gate_close : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_host_gate_open") == 0) {
+        return host_waits_supported ? (void *)ggml_backend_vk_host_gate_open : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_host_mark") == 0) {
+        return host_waits_supported ? (void *)ggml_backend_vk_host_mark : nullptr;
+    }
+    if (strcmp(name, "ggml_backend_host_mark_wait") == 0) {
+        return host_waits_supported ? (void *)ggml_backend_vk_host_mark_wait : nullptr;
+    }
+    GGML_UNUSED(reg);
     return nullptr;
 }
 

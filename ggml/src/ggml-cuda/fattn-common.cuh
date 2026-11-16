@@ -1028,6 +1028,76 @@ static __global__ void flash_attn_combine_results(
     dst[tid] = VKQ_numerator / VKQ_denominator;
 }
 
+// flash_attn_combine_results for one token whose output row feeds a single-row mul_mat_vec_q (attn_output): the
+// combined head is also written as its four q8_1 blocks, wave w quantizing values [32w, 32w + 32) the way
+// quantize_q8_1 does, into the context's q8_1 cache. Bit-identical to the combine plus quantize_q8_1.
+template<int D>
+__launch_bounds__(D, 1)
+static __global__ void flash_attn_combine_results_q8(
+        const float  * VKQ_parts_ptr,
+        const float2 * VKQ_meta_ptr,
+        float * dst_ptr,
+        void * vy_ptr,
+        const int parallel_blocks) {
+    static_assert(D % QK8_1 == 0 && QK8_1 == WARP_SIZE, "one wave per q8_1 block");
+    const float  * GGML_CUDA_RESTRICT VKQ_parts = VKQ_parts_ptr;
+    const float2 * GGML_CUDA_RESTRICT VKQ_meta  = VKQ_meta_ptr;
+    float        * GGML_CUDA_RESTRICT dst       = dst_ptr;
+
+    const int ne01 = gridDim.x;
+    const int ne02 = gridDim.y;
+
+    const int col      = blockIdx.x;
+    const int head     = blockIdx.y;
+    const int sequence = blockIdx.z;
+
+    const int j_dst_unrolled = (sequence*ne01 + col)*ne02 + head;
+
+    VKQ_parts += j_dst_unrolled * parallel_blocks*D;
+    VKQ_meta  += j_dst_unrolled * parallel_blocks;
+    dst       += j_dst_unrolled *                 D;
+
+    const int tid = threadIdx.x;
+    __builtin_assume(tid < D);
+
+    extern __shared__ float2 meta[];
+    for (int i = tid; i < 2*parallel_blocks; i += D) {
+        ((float *) meta)[i] = ((const float *)VKQ_meta) [i];
+    }
+
+    __syncthreads();
+
+    float kqmax = meta[0].x;
+    for (int l = 1; l < parallel_blocks; ++l) {
+        kqmax = max(kqmax, meta[l].x);
+    }
+
+    float VKQ_numerator   = 0.0f;
+    float VKQ_denominator = 0.0f;
+    for (int l = 0; l < parallel_blocks; ++l) {
+        const float KQ_max_scale = expf(meta[l].x - kqmax);
+
+        VKQ_numerator   += KQ_max_scale * VKQ_parts[l*D + tid];
+        VKQ_denominator += KQ_max_scale * meta[l].y;
+    }
+
+    const float xi = VKQ_numerator / VKQ_denominator;
+    dst[tid] = xi;
+
+    float amax = fabsf(xi);
+    amax = warp_reduce_max<QK8_1>(amax);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const int sum = warp_reduce_sum<QK8_1>((int) q);
+
+    block_q8_1 * y = (block_q8_1 *) vy_ptr + (int64_t) j_dst_unrolled*(D/QK8_1) + tid/QK8_1;
+    y->qs[tid % QK8_1] = q;
+    if (tid % QK8_1 == 0) {
+        y->ds = make_half2(d, d * sum);
+    }
+}
+
 template <int DV, int ncols1, int ncols2>
 void launch_fattn(
     ggml_backend_cuda_context & ctx, ggml_tensor * dst, fattn_kernel_t fattn_kernel, const int nwarps, const size_t nbytes_shared,
@@ -1370,8 +1440,25 @@ void launch_fattn(
         const size_t nbytes_shared_combine = parallel_blocks*sizeof(float2);
 
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks_num_combine, block_dim_combine, nbytes_shared_combine, main_stream);
-        ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
-            dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+        // one token: the attn_output mul_mat_vec_q that reads this row takes its q8_1 from the cache
+        ggml_cuda_q8_cache & qc = ctx.q8_cache;
+        const int64_t ne_row = KQV->ne[0]*KQV->ne[1];
+        bool combined_q8 = false;
+        if constexpr (DV == 128) {
+            if (Q->ne[1] == 1 && Q->ne[3] == 1 && KQV->type == GGML_TYPE_F32 && ggml_is_contiguous(KQV) &&
+                    KQV->ne[0] == DV && ne_row == DV*Q->ne[2] && ne_row <= GGML_CUDA_Q8_CACHE_MAX_NE &&
+                    qc.owner == &ctx && qc.enabled && qc.q8 != nullptr) {
+                ggml_cuda_kernel_launch(flash_attn_combine_results_q8<DV>, launch_params,
+                    dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, qc.q8, parallel_blocks);
+                qc.src = (const float *) KQV->data;
+                qc.ne  = ne_row;
+                combined_q8 = true;
+            }
+        }
+        if (!combined_q8) {
+            ggml_cuda_kernel_launch(flash_attn_combine_results<DV>, launch_params,
+                dst_tmp.ptr, dst_tmp_meta.ptr, (float *) KQV->data, parallel_blocks);
+        }
     }
     CUDA_CHECK(cudaGetLastError());
 }

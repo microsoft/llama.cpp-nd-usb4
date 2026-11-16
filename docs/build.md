@@ -13,6 +13,8 @@ cd llama.cpp
 
 The following sections describe how to build with different backends and options.
 
+For this fork's Windows NetworkDirect / USB4 build, RPC validation, and deployment instructions, see the [fork guide](windows-nd-usb4.md) and [HIP full-mesh quick start](../tools/rpc/README.md#windows-hip-full-mesh-quick-start). Upstream binaries do not include these fork-specific features.
+
 * [CPU Build](#cpu-build)
 * [BLAS Build](#blas-build)
 * [Metal Build](#metal-build)

@@ -82,6 +82,8 @@ static __global__ void group_norm_f32(const float * x, float * dst, const int gr
     }
 }
 
+#define ADD_RMS_NORM_MAX_PER_THREAD 8
+
 // 4 consecutive values of x as float4, x + 4*i is aligned to 4 values
 template <typename T>
 static __device__ __forceinline__ float4 rms_norm_load4(const T * x, const int i) {
@@ -824,6 +826,248 @@ void ggml_cuda_op_rms_norm_fused_add(ggml_backend_cuda_context & ctx,
                               add_ncols, add_nrows, add_nchannels, add_nsamples,
                               eps, stream);
     });
+}
+
+// ADD + RMS_NORM + MUL in one launch: sum = a + b is written to the ADD node (it stays live as the residual),
+// dst = rms_norm(sum) * mul. One block per row; each thread keeps its sum elements in registers between the
+// reduction and the output, so x is not re-read. The sum-of-squares order matches rms_norm_f32 at the same block size.
+template <int block_size, int max_per_thread>
+static __global__ void add_rms_norm_mul_f32(const float * a, const float * b, float * sum, const float * mul, float * dst,
+                                            const int ncols, const float eps, const uint3 mul_nrows_packed) {
+    ggml_cuda_pdl_lc();
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    a   += (int64_t) row*ncols;
+    b   += (int64_t) row*ncols;
+    sum += (int64_t) row*ncols;
+    dst += (int64_t) row*ncols;
+    mul += (int64_t) fastmodulo(row, mul_nrows_packed)*ncols;
+
+    float v[max_per_thread];
+    float tmp = 0.0f;
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int k = 0; k < max_per_thread; ++k) {
+        const int col = tid + k*block_size;
+        if (col < ncols) {
+            v[k]     = a[col] + b[col];
+            sum[col] = v[k];
+            tmp     += v[k] * v[k];
+        }
+    }
+
+    extern __shared__ float s_sum[];
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+
+#pragma unroll
+    for (int k = 0; k < max_per_thread; ++k) {
+        const int col = tid + k*block_size;
+        if (col < ncols) {
+            dst[col] = scale * v[k] * mul[col];
+        }
+    }
+}
+
+// The opt node's layout (tp3-fusion-a2-r1, 1.89x on the fixture): for ncols == 4096, 256 threads each hold
+// 4 slots x 4 columns. Slot s of thread t plays logical thread t + 256*s of a 1024-thread block, so every
+// partial sum and the 32-wave reduction keep the tested scalar 1024-thread reduction order.
+template <int block_size, int fixed_ncols, int slots>
+static __global__ __launch_bounds__(block_size) void add_rms_norm_mul_f32_slots(
+        const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ sum,
+        const float * __restrict__ mul, float * __restrict__ dst, const float eps, const uint3 mul_nrows_packed) {
+    constexpr int logical_size   = slots*block_size;
+    constexpr int physical_waves = block_size/WARP_SIZE;
+    constexpr int logical_waves  = logical_size/WARP_SIZE;
+    constexpr int items          = fixed_ncols/logical_size;
+    static_assert(fixed_ncols % logical_size == 0 && logical_waves <= WARP_SIZE, "full tiles, one reducing wave");
+    ggml_cuda_pdl_lc();
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int wave = tid / WARP_SIZE;
+
+    a   += (int64_t) row*fixed_ncols;
+    b   += (int64_t) row*fixed_ncols;
+    sum += (int64_t) row*fixed_ncols;
+    dst += (int64_t) row*fixed_ncols;
+    mul += (int64_t) fastmodulo(row, mul_nrows_packed)*fixed_ncols;
+
+    float v[slots][items];
+    float partial[slots] = {};
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int s = 0; s < slots; ++s) {
+#pragma unroll
+        for (int k = 0; k < items; ++k) {
+            const int col = tid + s*block_size + k*logical_size;
+            v[s][k]     = a[col] + b[col];
+            sum[col]    = v[s][k];
+            // explicit FMA: rms_norm_f32 compiles its `tmp += xi * xi` to FMAs, but -ffp-contract=fast only allows
+            // contraction, and here the compiler kept some as mul + add, which changed rows by 1 ulp
+            partial[s] = fmaf(v[s][k], v[s][k], partial[s]);
+        }
+    }
+
+    __shared__ float s_sum[logical_waves];
+#pragma unroll
+    for (int s = 0; s < slots; ++s) {
+        const float reduced = warp_reduce_sum(partial[s]);
+        if (lane == 0) {
+            s_sum[wave + s*physical_waves] = reduced;
+        }
+    }
+    __syncthreads();
+    float tmp = lane < logical_waves ? s_sum[lane] : 0.0f;
+    tmp = warp_reduce_sum(tmp);
+
+    const float mean  = tmp / fixed_ncols;
+    const float scale = rsqrtf(mean + eps);
+
+#pragma unroll
+    for (int s = 0; s < slots; ++s) {
+#pragma unroll
+        for (int k = 0; k < items; ++k) {
+            const int col = tid + s*block_size + k*logical_size;
+            dst[col] = scale * v[s][k] * mul[col];
+        }
+    }
+}
+
+// One row (decode) of add_rms_norm_mul_f32_slots<256, 4096, 4> that also writes dst as q8_1 blocks, the input of
+// the mul_mat_vec_q that follow (q/k/v, or gate/up). The 1-workgroup kernel would serialize the 128 blocks (C2), so
+// the row is spread over 16 workgroups: each computes the row's sum of squares exactly as the 1-workgroup kernel
+// does (same slots, same order), then writes only slice j = (s, k) = (j % 4, j / 4), columns 256*s + 1024*k + t,
+// whose 8 q8_1 blocks are one wave each, quantized as quantize_q8_1 does. Bit-identical to the slots kernel plus
+// quantize_q8_1.
+static __global__ __launch_bounds__(256) void add_rms_norm_mul_f32_slots_q8(
+        const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ sum,
+        const float * __restrict__ mul, float * __restrict__ dst, void * __restrict__ vy, const float eps) {
+    // Keep the stored product identical to the separate normalization kernel.
+#pragma clang fp contract(off)
+    constexpr int block_size     = 256;
+    constexpr int fixed_ncols    = 4096;
+    constexpr int slots          = 4;
+    constexpr int logical_size   = slots*block_size;
+    constexpr int physical_waves = block_size/WARP_SIZE;
+    constexpr int logical_waves  = logical_size/WARP_SIZE;
+    constexpr int items          = fixed_ncols/logical_size;
+    static_assert(QK8_1 == WARP_SIZE, "one wave per q8_1 block");
+    const int js   = blockIdx.x % slots;
+    const int jk   = blockIdx.x / slots;
+    const int tid  = threadIdx.x;
+    const int lane = tid % WARP_SIZE;
+    const int wave = tid / WARP_SIZE;
+
+    float v[slots][items];
+    float partial[slots] = {};
+#pragma unroll
+    for (int s = 0; s < slots; ++s) {
+#pragma unroll
+        for (int k = 0; k < items; ++k) {
+            const int col = tid + s*block_size + k*logical_size;
+            v[s][k]    = a[col] + b[col];
+            partial[s] = fmaf(v[s][k], v[s][k], partial[s]);
+        }
+    }
+
+    __shared__ float s_sum[logical_waves];
+#pragma unroll
+    for (int s = 0; s < slots; ++s) {
+        const float reduced = warp_reduce_sum(partial[s]);
+        if (lane == 0) {
+            s_sum[wave + s*physical_waves] = reduced;
+        }
+    }
+    __syncthreads();
+    float tmp = lane < logical_waves ? s_sum[lane] : 0.0f;
+    tmp = warp_reduce_sum(tmp);
+
+    const float mean  = tmp / fixed_ncols;
+    const float scale = rsqrtf(mean + eps);
+
+    float vj = 0.0f;
+#pragma unroll
+    for (int s = 0; s < slots; ++s) {
+#pragma unroll
+        for (int k = 0; k < items; ++k) {
+            if (s == js && k == jk) {
+                vj = v[s][k];
+            }
+        }
+    }
+    const int col = tid + js*block_size + jk*logical_size;
+    sum[col] = vj;
+    const float xi = scale * vj * mul[col];
+    dst[col] = xi;
+
+    float amax = fabsf(xi);
+    amax = warp_reduce_max<QK8_1>(amax);
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const int bsum = warp_reduce_sum<QK8_1>((int) q);
+    block_q8_1 * y = (block_q8_1 *) vy + col/QK8_1;
+    y->qs[lane] = q;
+    if (lane == 0) {
+        y->ds = make_half2(d, d * bsum);
+    }
+}
+
+// Shapes are checked by ggml_cuda_can_fuse: add_node, its srcs and mul_tensor are contiguous f32 of one shape,
+// the weight is contiguous with ne0 == ncols and broadcasts over rows only.
+void ggml_cuda_op_add_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add_node, ggml_tensor * rms_norm,
+                                     ggml_tensor * mul_tensor) {
+    const ggml_tensor * w = mul_tensor->src[0] == rms_norm ? mul_tensor->src[1] : mul_tensor->src[0];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+
+    const int     ncols = add_node->ne[0];
+    const int64_t nrows = ggml_nrows(add_node);
+    GGML_ASSERT(ncols <= 1024*ADD_RMS_NORM_MAX_PER_THREAD);
+
+    const float * a_d   = (const float *) add_node->src[0]->data;
+    const float * b_d   = (const float *) add_node->src[1]->data;
+    float *       sum_d = (float *) add_node->data;
+    const float * w_d   = (const float *) w->data;
+    float *       dst_d = (float *) mul_tensor->data;
+
+    const uint3 mul_nrows_packed = init_fastdiv_values((uint32_t) ggml_nrows(w));
+    const dim3  blocks_num(nrows, 1, 1);
+    cudaStream_t stream = ctx.stream();
+
+    if (ncols == 4096) {
+        const dim3 block_dims(256, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = {blocks_num, block_dims, 0, stream};
+        ggml_cuda_q8_cache & qc = ctx.q8_cache;
+        // the q8 variant spreads one row over 16 blocks that each read all of a and b but write only their slice of
+        // outputs, so neither sum nor dst may overwrite a or b.
+        auto overlaps = [&](const float * x) {
+            return (sum_d < x + ncols && x < sum_d + ncols) || (dst_d < x + ncols && x < dst_d + ncols);
+        };
+        if (nrows == 1 && qc.enabled && qc.owner == &ctx && qc.q8 != nullptr && ggml_nrows(w) == 1 &&
+                !overlaps(a_d) && !overlaps(b_d)) {
+            // decode: the q/k/v and gate/up mul_mat_vec_q read this q8_1 instead of quantizing dst themselves
+            add_rms_norm_mul_f32_slots_q8<<<16, 256, 0, stream>>>(a_d, b_d, sum_d, w_d, dst_d, qc.q8, eps);
+            qc.src = dst_d;
+            qc.ne  = ncols;
+        } else {
+            ggml_cuda_kernel_launch(add_rms_norm_mul_f32_slots<256, 4096, 4>, launch_params, a_d, b_d, sum_d, w_d, dst_d, eps, mul_nrows_packed);
+        }
+    } else if (ncols < 1024) {
+        const dim3 block_dims(256, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = {blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream};
+        ggml_cuda_kernel_launch(add_rms_norm_mul_f32<256, 4>, launch_params, a_d, b_d, sum_d, w_d, dst_d, ncols, eps, mul_nrows_packed);
+    } else {
+        const dim3 block_dims(1024, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = {blocks_num, block_dims, block_dims.x > WARP_SIZE ? 32 * sizeof(float): 0, stream};
+        ggml_cuda_kernel_launch(add_rms_norm_mul_f32<1024, ADD_RMS_NORM_MAX_PER_THREAD>, launch_params, a_d, b_d, sum_d, w_d, dst_d, ncols, eps, mul_nrows_packed);
+    }
 }
 
 void ggml_cuda_op_rms_norm_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {

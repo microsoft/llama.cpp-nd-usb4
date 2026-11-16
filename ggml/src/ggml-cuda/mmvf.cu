@@ -157,6 +157,9 @@ static __global__ void mul_mat_vec_f(
             }
         }
 
+#if defined(GGML_USE_HIP)
+#pragma unroll 2
+#endif
         for (int col2 = tid; col2 < ncols2; col2 += block_size) {
             const float2 tmpx = x2[col2];
             float2 tmpx_gate = make_float2(0.0f, 0.0f);

@@ -584,3 +584,55 @@ void ggml_cuda_op_repeat_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             GGML_ASSERT(false);
     }
 }
+
+// MoE expert reduce: dst[t, c] = sum_k experts[t, k, c] * weights[t, k], i.e. the MUL ffn_moe_weighted followed by the
+// ADD chain over its n_used views, in one launch. Products and sums are rounded separately and added in view order,
+// so the result is bit-identical to the unfused MUL + multi-add.
+template <int n_used_t>
+static __global__ void k_moe_weighted_sum_f32(const float * __restrict__ experts, const float * __restrict__ weights,
+                                              float * __restrict__ dst, const int ncols, const int n_used_rt,
+                                              const int64_t s_e1, const int64_t s_e2, const int64_t s_w1,
+                                              const int64_t s_w2, const int64_t s_d1) {
+    // MUL then the ADD chain round every product and every partial sum; HIP's __fadd_rn/__fmul_rn are plain
+    // operators that -ffp-contract=fast turns into FMAs, so contraction is switched off here instead.
+#pragma clang fp contract(off)
+    const int n_used = n_used_t > 0 ? n_used_t : n_used_rt;
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (c >= ncols) {
+        return;
+    }
+    experts += t*s_e2 + c;
+    weights += t*s_w2;
+    float acc = experts[0] * weights[0];
+#pragma unroll
+    for (int k = 1; k < (n_used_t > 0 ? n_used_t : 16); ++k) {
+        if (n_used_t == 0 && k >= n_used) {
+            break;
+        }
+        acc = acc + experts[k*s_e1] * weights[k*s_w1];
+    }
+    dst[t*s_d1 + c] = acc;
+}
+
+void ggml_cuda_op_moe_weighted_sum(ggml_backend_cuda_context & ctx, const ggml_tensor * experts,
+                                   const ggml_tensor * weights, ggml_tensor * dst) {
+    const int     ncols    = (int) experts->ne[0];
+    const int     n_used   = (int) experts->ne[1];
+    const int     n_tokens = (int) experts->ne[2];
+    const size_t  ts       = sizeof(float);
+    const int64_t s_e1 = experts->nb[1]/ts, s_e2 = experts->nb[2]/ts;
+    const int64_t s_w1 = weights->nb[1]/ts, s_w2 = weights->nb[2]/ts;
+    const int64_t s_d1 = dst->nb[1]/ts;
+    const int block = 256;
+    const dim3 grid((ncols + block - 1)/block, n_tokens, 1);
+    cudaStream_t stream = ctx.stream();
+    const float * e = (const float *) experts->data;
+    const float * w = (const float *) weights->data;
+    float       * d = (float       *) dst->data;
+    if (n_used == 8) {
+        k_moe_weighted_sum_f32<8><<<grid, block, 0, stream>>>(e, w, d, ncols, n_used, s_e1, s_e2, s_w1, s_w2, s_d1);
+    } else {
+        k_moe_weighted_sum_f32<0><<<grid, block, 0, stream>>>(e, w, d, ncols, n_used, s_e1, s_e2, s_w1, s_w2, s_d1);
+    }
+}

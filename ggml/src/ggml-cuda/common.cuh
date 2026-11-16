@@ -1378,6 +1378,17 @@ struct ggml_tensor_extra_gpu {
 struct ggml_cuda_graph;
 struct ggml_cuda_stream_context;
 
+#define GGML_CUDA_Q8_CACHE_MAX_NE 8192
+struct ggml_cuda_q8_cache {
+    const void  * owner   = nullptr;
+    const float * src     = nullptr;
+    int64_t       ne      = 0;
+    void        * q8      = nullptr;
+    uint32_t    * router_counter = nullptr;
+    bool          tried   = false;
+    bool          enabled = false;
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -1411,6 +1422,21 @@ struct ggml_backend_cuda_context {
     // Check if any CUDA graph has an instance for this context
     bool any_cuda_graph_has_instance() const;
 #endif // USE_CUDA_GRAPH
+
+    // Host marks: events the host polls to wait for prior work without a full synchronize
+    // Host gate: the stream waits for a pinned host word the host bumps later (HIP only)
+    // (see ggml_backend_cuda_host_mark / ggml_backend_cuda_host_gate_close)
+    std::vector<cudaEvent_t> host_marks;
+    size_t                   host_mark_next  = 0;
+    uint32_t *               host_mark_word  = nullptr; // pinned; HIP marks are stream writes to it
+    uint32_t                 host_mark_gen   = 0;
+    uint32_t *               host_gate_word  = nullptr; // pinned
+    uint32_t                 host_gate_gen   = 0;
+    bool                     host_gate_closed = false;
+
+    // Reuse is local to one graph evaluation and disabled for concurrent streams.
+    ggml_cuda_q8_cache q8_cache;
+    std::vector<const ggml_tensor *> hoisted_nodes;
 
     explicit ggml_backend_cuda_context(int device);
 

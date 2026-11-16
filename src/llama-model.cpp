@@ -588,6 +588,18 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
         }
 
+        const char * mirror_attention = std::getenv("LLAMA_Q4_MIRROR_ATTN");
+        if (mirror_attention && strcmp(mirror_attention, "1") == 0) {
+            if (ud->model->arch != LLM_ARCH_QWEN3MOE || hparams.n_layer() != 94 ||
+                    hparams.n_embd != 4096 || hparams.n_expert != 128 || hparams.n_expert_used() != 8 || ud->n_devices != 3) {
+                throw std::runtime_error("LLAMA_Q4_MIRROR_ATTN requires three-device Qwen3-235B tensor split");
+            }
+            if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_kv_weight) ||
+                    std::regex_match(tensor_name, pattern_attn_out_weight) || std::regex_match(tensor_name, pattern_kv_cache)) {
+                LLAMA_LOG_INFO("LLAMA_Q4_MIRROR_ATTN tensor=%s bytes=%zu devices=3\n", tensor->name, ggml_nbytes(tensor));
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
+            }
+        }
         // standard attention
         if (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_kv_weight)) {
             return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight", "ssm_out.weight");

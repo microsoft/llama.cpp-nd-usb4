@@ -16,3 +16,8 @@ void ggml_cuda_op_mul_mat_vec_q(
     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
     const int64_t src1_padded_row_size, cudaStream_t stream);
+
+// Q/K/V-style groups: three single-row MUL_MATs on one src1 in one launch (RDNA3.5 Q4_K/Q6_K kernel), bit-identical
+// to three ggml_cuda_mul_mat_vec_q calls.
+bool ggml_cuda_mul_mat_vec_q_multi_supported(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm);
+void ggml_cuda_mul_mat_vec_q_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const mm[3]);

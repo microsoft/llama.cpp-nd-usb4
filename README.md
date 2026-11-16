@@ -17,6 +17,16 @@
 
 </div>
 
+## Windows NetworkDirect / USB4 fork
+
+This Microsoft fork adds optional Windows NetworkDirect transport, three-host RPC mesh execution, AMD HIP compute optimizations, and Vulkan tensor-parallel options to upstream llama.cpp.
+
+- [Fork build, usage, and validation guide](docs/windows-nd-usb4.md)
+- [Windows HIP full-mesh quick start](tools/rpc/README.md#windows-hip-full-mesh-quick-start)
+- [Contributors and attribution](CONTRIBUTORS.md), [contribution guidelines](CONTRIBUTING.md), and [MIT license](LICENSE)
+
+Build this fork from source for these features; upstream installers and releases do not include them. Drivers/providers, SDKs, and model weights are obtained separately. Deploy matching binaries on every host and keep unauthenticated RPC on a trusted network.
+
 ## Description
 
 The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.

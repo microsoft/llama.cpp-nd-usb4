@@ -225,6 +225,10 @@ extern "C" {
 
     typedef void   (*ggml_backend_comm_free_t)(void * comm_ctx);
     typedef bool   (*ggml_backend_comm_allreduce_tensor_t)(void * comm_ctx, struct ggml_tensor ** tensors);
+    // Optional batched compute/allreduce. Arrays are [backend * n_subgraphs + subgraph];
+    // a null ar_nodes entry means no reduction follows that graph. False selects the fallback.
+    typedef bool   (*ggml_backend_comm_exec_sequence_t)(void * comm_ctx, size_t n_backends, size_t n_subgraphs,
+                                                        struct ggml_cgraph ** cgraphs, struct ggml_tensor ** ar_nodes);
 
     // Split buffer type for tensor parallelism (old)
     typedef ggml_backend_buffer_type_t   (*ggml_backend_split_buffer_type_t)(int main_device, const float * tensor_split);

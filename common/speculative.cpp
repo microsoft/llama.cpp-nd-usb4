@@ -3040,11 +3040,10 @@ common_params common_base_params_to_speculative(const common_params & params) {
         result.n_gpu_layers          = params_spec.n_gpu_layers;
         result.tensor_buft_overrides = params_spec.tensor_buft_overrides;
 
-        // a draft pinned to a single device doesn't need the meta wrapper an inherited -sm tensor would give it
-        // (the device list is null-terminated, so a single device means size 2)
-        const size_t n_devs = std::count_if(params_spec.devices.begin(), params_spec.devices.end(),
+        // An explicitly local draft does not need the target's tensor-split wrapper.
+        const size_t n_devs = std::count_if(result.devices.begin(), result.devices.end(),
                 [](ggml_backend_dev_t d) { return d != nullptr; });
-        if (n_devs == 1) {
+        if (result.split_mode == LLAMA_SPLIT_MODE_TENSOR && !result.devices.empty() && n_devs <= 1) {
             result.split_mode = LLAMA_SPLIT_MODE_LAYER;
         }
 

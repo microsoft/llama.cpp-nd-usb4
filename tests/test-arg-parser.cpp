@@ -454,8 +454,40 @@ static void test(void) {
     printf("test-arg-parser: all tests OK\n\n");
 }
 
-int main(void) {
+static void test_speculative_params() {
+    common_params target;
+    target.split_mode = LLAMA_SPLIT_MODE_TENSOR;
+    target.speculative.draft.mparams.path = "draft.gguf";
+
+    auto first_device = reinterpret_cast<ggml_backend_dev_t>(uintptr_t(1));
+    auto second_device = reinterpret_cast<ggml_backend_dev_t>(uintptr_t(2));
+    target.speculative.draft.devices = {nullptr};
+    assert(common_base_params_to_speculative(target).split_mode == LLAMA_SPLIT_MODE_LAYER);
+    target.speculative.draft.devices = {first_device, nullptr};
+    auto draft = common_base_params_to_speculative(target);
+    assert(draft.split_mode == LLAMA_SPLIT_MODE_LAYER);
+    assert(draft.devices == target.speculative.draft.devices);
+    assert(target.split_mode == LLAMA_SPLIT_MODE_TENSOR);
+    target.speculative.draft.devices = {first_device, second_device, nullptr};
+    assert(common_base_params_to_speculative(target).split_mode == LLAMA_SPLIT_MODE_TENSOR);
+    target.speculative.draft.devices.clear();
+    assert(common_base_params_to_speculative(target).split_mode == LLAMA_SPLIT_MODE_TENSOR);
+    target.devices = {first_device, nullptr};
+    assert(common_base_params_to_speculative(target).split_mode == LLAMA_SPLIT_MODE_LAYER);
+    target.devices = {first_device, second_device, nullptr};
+    assert(common_base_params_to_speculative(target).split_mode == LLAMA_SPLIT_MODE_TENSOR);
+    target.split_mode = LLAMA_SPLIT_MODE_ROW;
+    target.speculative.draft.devices = {first_device, nullptr};
+    assert(common_base_params_to_speculative(target).split_mode == LLAMA_SPLIT_MODE_ROW);
+    printf("SPECULATIVE_PARAMS_PASS target_unchanged=1 explicit_local=1 automatic_and_multi_preserved=1\n");
+}
+
+int main(int argc, char ** argv) {
     try {
+        test_speculative_params();
+        if (argc == 2 && std::string(argv[1]) == "--speculative-params") {
+            return 0;
+        }
         test();
     } catch (std::exception & e) {
         fprintf(stderr, "test-arg-parser: exception: %s\n", e.what());
